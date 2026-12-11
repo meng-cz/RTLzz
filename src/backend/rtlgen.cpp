@@ -984,10 +984,15 @@ private:
                 return portElementRef(ops[0], static_cast<std::size_t>(ops[1].constant.toU64()));
             }
             return operand(ops[0]) + "[" + operand(ops[1]) + "]";
-        case beir::OperationKind::AddCarry:
+        case beir::OperationKind::AddCarry: {
             need(3);
-            return std::to_string(widthOf(op.type)) + "'((" + operand(ops[0]) + " + " +
-                   operand(ops[1]) + " + " + operand(ops[2]) + "))";
+            const int result_width = widthOf(op.type);
+            auto addend = [&](const beir::Operand& value) {
+                return resizeExpr(operand(value), widthOf(value.type), result_width, false);
+            };
+            return std::to_string(result_width) + "'((" + addend(ops[0]) + " + " +
+                   addend(ops[1]) + " + " + addend(ops[2]) + "))";
+        }
         case beir::OperationKind::Binary:
             need(2);
             {

@@ -104,6 +104,37 @@ static void addCarryConstantPropagation() {
     CHECK(graph.program().signal(result.node).driver->kind == OperationKind::Assign);
 }
 
+static void addCarryRtlOperandWidths() {
+    Program program;
+    program.function_name = "addcarry_operand_widths";
+    auto expose = [&](const Operand& value, PortDirection direction) {
+        program.signal(value.node).port_name = value.text;
+        program.ports.push_back({value.text, direction, value.type, {value.node}});
+    };
+    auto lhs = signal(program, "lhs", 16);
+    auto rhs = signal(program, "rhs", 16);
+    auto carry = signal(program, "carry", 1);
+    expose(lhs, PortDirection::Input);
+    expose(rhs, PortDirection::Input);
+    expose(carry, PortDirection::Input);
+
+    Operation op;
+    op.kind = OperationKind::AddCarry;
+    op.type = {17, {}};
+    op.operands = {lhs, rhs, literal(0, 1)};
+    expose(signal(program, "sum_zero", 17, op), PortDirection::Output);
+    op.operands[2] = literal(1, 1);
+    expose(signal(program, "sum_one", 17, op), PortDirection::Output);
+    op.operands[2] = carry;
+    expose(signal(program, "sum_carry", 17, op), PortDirection::Output);
+
+    const auto rtl = pred::rtlgen::emitSystemVerilog(program);
+    const std::string prefix = "17'((({1'h0, lhs}) + ({1'h0, rhs}) + ";
+    CHECK(rtl.find(prefix + "({16'h0, 1'h0})))") != std::string::npos);
+    CHECK(rtl.find(prefix + "({16'h0, 1'h1})))") != std::string::npos);
+    CHECK(rtl.find(prefix + "({16'h0, carry})))") != std::string::npos);
+}
+
 static void algebraicSimplification() {
     Program program;
     auto a = signal(program, "a", 1);
@@ -357,6 +388,7 @@ int main() {
     valueFacts();
     constantPropagation();
     addCarryConstantPropagation();
+    addCarryRtlOperandWidths();
     algebraicSimplification();
     widthPropagation();
     knownBitsEqualityWidth();
