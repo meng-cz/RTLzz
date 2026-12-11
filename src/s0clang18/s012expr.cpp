@@ -861,11 +861,12 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
     }
 
     if (const auto* construct = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
-        if (construct->getNumArgs() == 0 && exprType(context, expr, loc).is_hw_int &&
+        auto type = exprType(context, expr, loc);
+        if (construct->getNumArgs() == 0 && type.is_hw_int &&
             (construct->requiresZeroInitialization() || construct->isListInitialization())) {
-            return buildInitializationExpr(context, expr, exprType(context, expr, loc));
+            return buildInitializationExpr(context, expr, type);
         }
-        if (construct->getNumArgs() == 0 && !exprType(context, expr, loc).is_hw_int &&
+        if (construct->getNumArgs() == 0 && !type.is_hw_int &&
             !construct->getConstructor()->isTrivial()) {
             return failExpr(context, expr,
                 "Nontrivial default constructor is not supported for initialization");
@@ -873,8 +874,10 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
         ExprBuildResult result;
         auto out = std::make_shared<pred::v2::Expr>();
         out->kind = pred::v2::ExprKind::Call;
-        out->callee = typeLabel(exprType(context, expr, loc));
-        out->type = exprType(context, expr, loc);
+        out->type = type;
+        // The result may be const-qualified, but constructor names are not.
+        type.is_const = false;
+        out->callee = typeLabel(type);
         out->debug_loc = loc;
         for (const clang::Expr* arg : construct->arguments()) {
             auto built = buildChild(context, arg);

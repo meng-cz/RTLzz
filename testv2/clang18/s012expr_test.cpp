@@ -69,6 +69,8 @@ Int<8> out_value;
 void hls_main() {
     Int<8> sum = a + b;
     Int<8> narrowed = Int<8>(sum);
+    const Int<5> previous_index = Int<5>(a);
+    const Int<5> selected_index = sel ? previous_index : Int<5>(0);
     bool flag = sel ? true : false;
     Pair pair{narrowed, b};
     Pair zero_pair{};
@@ -231,6 +233,15 @@ int main() {
     CHECK(narrowed->kind == pred::v2::ExprKind::Cast);
     CHECK(narrowed->cast_expr != nullptr);
     CHECK(narrowed->type.width == 8);
+
+    auto selected_index = buildRequired(context, collector.vars.at("selected_index"));
+    CHECK(selected_index->kind == pred::v2::ExprKind::Ternary);
+    CHECK(selected_index->type.is_const);
+    CHECK(selected_index->then_expr != nullptr);
+    CHECK(selected_index->then_expr->kind == pred::v2::ExprKind::Call);
+    CHECK(selected_index->then_expr->callee == "Int<5>");
+    CHECK(selected_index->then_expr->type.is_const);
+    CHECK(selected_index->then_expr->type.width == 5);
 
     auto flag = buildRequired(context, collector.vars.at("flag"));
     CHECK(flag->kind == pred::v2::ExprKind::Ternary);
