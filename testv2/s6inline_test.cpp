@@ -559,6 +559,49 @@ static void indirectRecursionDetectedInS6() {
                         "Recursive helper/lambda call graph reached S6");
 }
 
+static void wideningConstructorsKeepTheirOperandViews() {
+    FunctionAST top;
+    top.name = "top";
+    top.return_type = voidType();
+    top.params = {valueParam("input", int8()), outputParam("output", int16())};
+
+    auto helper = std::make_shared<FunctionAST>();
+    helper->name = "widen";
+    helper->return_type = int16();
+    helper->params = {valueParam("x", int8())};
+    auto signed_view = int8();
+    signed_view.name = "IntSignedView<8>";
+    signed_view.hw_kind = "signed_view";
+    signed_view.is_signed = true;
+    helper->body = {
+        decl("signed_value", int16(),
+             call("Int<16>", {call("sint", {make_var("x", int8())}, signed_view)}, int16())),
+        decl("unsigned_value", int16(), call("Int<16>", {make_var("x", int8())}, int16())),
+        ret(make_binary("^", make_var("signed_value", int16()),
+                        make_var("unsigned_value", int16()), int16())),
+    };
+    top.helpers = {helper};
+    top.body = {assign(make_var("output", int16()),
+                       call("widen", {make_var("input", int8())}, int16()))};
+
+    auto s6 = runS6(top);
+    int signed_constructors = 0;
+    int unsigned_constructors = 0;
+    for (const auto& block : s6.program->top.blocks) {
+        for (const auto& node : block->stmts) {
+            const auto& stmt = *node.stmt;
+            if (stmt.kind != s3statementize::S3StmtKind::Construct) continue;
+            CHECK(stmt.args.size() == 1);
+            CHECK(stmt.args.front().type.width == 8);
+            CHECK(stmt.result_type.width == 16);
+            if (stmt.args.front().signed_view) ++signed_constructors;
+            else ++unsigned_constructors;
+        }
+    }
+    CHECK(signed_constructors == 1);
+    CHECK(unsigned_constructors == 1);
+}
+
 static void sourceIntegrationInline() {
     auto s6 = runS6(parseFixture("testv2/unit_fixtures/s6inline/source_helpers.logic.cpp"));
     expectNoCalls(s6.program->top);
@@ -588,6 +631,7 @@ int main() {
     lambdaWinsOverSameNameHelper();
     helperCallsLambdaInline();
     indirectRecursionDetectedInS6();
+    wideningConstructorsKeepTheirOperandViews();
     sourceIntegrationInline();
     sourceLoopCallsInlineAfterUnroll();
     return 0;
