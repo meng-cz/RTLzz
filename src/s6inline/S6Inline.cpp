@@ -348,7 +348,14 @@ S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMa
         out->op.operands[index] = std::move(operand);
     }
     if (stmt->call_result) out->call_result = remapLValue(fn, stmt->call_result.value(), map);
-    for (auto& arg : out->args) arg = applyOperandBinding(fn, arg, map);
+    // A widening Int constructor uses the argument's signed view to choose
+    // sign extension. Keep that view when rebinding the source symbol.
+    const bool widening_int_constructor =
+        stmt->kind == S3StmtKind::Construct && stmt->result_type.hw_kind == "Int" &&
+        stmt->args.size() == 1 && stmt->result_type.width > stmt->args.front().type.width;
+    for (auto& arg : out->args) {
+        arg = applyOperandBinding(fn, arg, map, widening_int_constructor);
+    }
     out->condition = applyOperandBinding(fn, stmt->condition, map);
     out->condition_prelude = remapStmtList(fn, stmt->condition_prelude, map);
     out->then_body = remapStmtList(fn, stmt->then_body, map);
