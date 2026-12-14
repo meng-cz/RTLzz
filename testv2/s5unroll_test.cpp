@@ -3,6 +3,7 @@
 #include "s3statementize/S3Statementize.h"
 #include "s4cfg/S4CFG.h"
 #include "s5unroll/S5Unroll.h"
+#include "s6inline/S6Inline.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -291,6 +292,47 @@ static void loopDerivedVariableChainPropagatesAcrossBlocks() {
     expectContains(run.debug, "assign out = 2");
 }
 
+static void castInductionArgumentKeepsItsStorageType() {
+    auto top = baseTop();
+    const auto u32 = uint32Type();
+    auto helper = std::make_shared<FunctionAST>();
+    helper->name = "read_at";
+    helper->return_type = u32;
+    helper->params.push_back(inputParam("index", u32));
+    auto returned = std::make_shared<Stmt>();
+    returned->kind = StmtKind::Return;
+    returned->return_value = make_var("index", u32);
+    helper->body.push_back(returned);
+    top.helpers.push_back(helper);
+
+    auto cast = std::make_shared<Expr>();
+    cast->kind = ExprKind::Cast;
+    cast->type = u32;
+    cast->cast_type = u32;
+    cast->cast_expr = make_var("i", u32);
+    auto call = std::make_shared<Expr>();
+    call->kind = ExprKind::Call;
+    call->type = u32;
+    call->callee = "read_at";
+    call->args.push_back(cast);
+    top.body.push_back(forStmt("i", 0, 2, {assign(make_var("out", u32), call)}));
+
+    const auto unrolled = runS5(top);
+    auto inlined = pred::s6inline::inlineCFGProgram(*unrolled.result.program);
+    if (!inlined.ok()) std::cerr << inlined.error->formatted << "\n";
+    CHECK(inlined.ok());
+    CHECK(inlined.summaries.size() == 2);
+    for (const auto& block : unrolled.result.program->top.blocks) {
+        for (const auto& item : block->stmts) {
+            if (item.stmt->kind != pred::s3statementize::S3StmtKind::Call) continue;
+            const auto& argument = item.stmt->args.at(0);
+            CHECK(argument.kind == pred::s3statementize::OperandKind::Literal);
+            CHECK(argument.type.hw_kind == "Int");
+            CHECK(argument.type.width == 32);
+        }
+    }
+}
+
 static void nestedDynamicContinueAndBreakAreMasked() {
     auto top = baseTop();
     top.params.insert(top.params.begin(), inputParam("stop_inner", boolType()));
@@ -410,6 +452,7 @@ int main() {
     simpleLoopUnrollsToLiteralIterations();
     nestedLoopsAreUnrolledInsideOut();
     loopDerivedVariableChainPropagatesAcrossBlocks();
+    castInductionArgumentKeepsItsStorageType();
     nestedDynamicContinueAndBreakAreMasked();
     breakInLoopBodyKeepsExitPathAndRemovesBackedge();
     dynamicBreakInBranchMasksLaterIterations();
