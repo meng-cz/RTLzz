@@ -104,6 +104,38 @@ static void addCarryConstantPropagation() {
     CHECK(graph.program().signal(result.node).driver->kind == OperationKind::Assign);
 }
 
+static void binaryRtlOperandWidths() {
+    Program program;
+    program.function_name = "binary_operand_widths";
+    auto expose = [&](const Operand& value, PortDirection direction) {
+        program.signal(value.node).port_name = value.text;
+        program.ports.push_back({value.text, direction, value.type, {value.node}});
+    };
+    auto lhs = signal(program, "lhs", 32);
+    auto rhs = signal(program, "rhs", 64);
+    expose(lhs, PortDirection::Input);
+    expose(rhs, PortDirection::Input);
+
+    Operation op;
+    op.kind = OperationKind::Binary;
+    op.op = OpCode::Add;
+    op.type = {64, {}};
+    op.operands = {lhs, rhs};
+    expose(signal(program, "sum", 64, op), PortDirection::Output);
+    op.op = OpCode::Sub;
+    op.operands = {rhs, lhs};
+    expose(signal(program, "difference", 64, op), PortDirection::Output);
+    op.op = OpCode::Add;
+    op.operands = {lhs, rhs};
+    op.operands[0].signed_view = true;
+    expose(signal(program, "mixed_sum", 64, op), PortDirection::Output);
+
+    const auto rtl = pred::rtlgen::emitSystemVerilog(program);
+    CHECK(rtl.find("$unsigned(64'($unsigned(lhs))) + $unsigned(64'($unsigned(rhs)))") != std::string::npos);
+    CHECK(rtl.find("$unsigned(64'($unsigned(rhs))) - $unsigned(64'($unsigned(lhs)))") != std::string::npos);
+    CHECK(rtl.find("$unsigned(64'($signed(lhs))) + $unsigned(64'($unsigned(rhs)))") != std::string::npos);
+}
+
 static void algebraicSimplification() {
     Program program;
     auto a = signal(program, "a", 1);
@@ -357,6 +389,7 @@ int main() {
     valueFacts();
     constantPropagation();
     addCarryConstantPropagation();
+    binaryRtlOperandWidths();
     algebraicSimplification();
     widthPropagation();
     knownBitsEqualityWidth();

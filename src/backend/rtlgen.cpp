@@ -991,19 +991,20 @@ private:
         case beir::OperationKind::Binary:
             need(2);
             {
-                if (op.op == beir::OpCode::Mul) {
-                    // Multiply modulo the BEIR result width. Extend each operand
-                    // using its own signed view before combining their bit patterns;
-                    // SV otherwise makes mixed signed/unsigned multiplication unsigned.
+                if (op.op == beir::OpCode::Add || op.op == beir::OpCode::Sub ||
+                    op.op == beir::OpCode::Mul) {
+                    // Size arithmetic modulo the BEIR result width. Operand widths
+                    // can differ after width optimization. Extend each using its
+                    // own signed view before combining their bit patterns.
                     const auto width = std::to_string(widthOf(op.type));
-                    auto multiplyOperand = [&](const beir::Operand& value) {
+                    auto sizedOperand = [&](const beir::Operand& value) {
                         const bool is_signed = value.signed_view || value.constant.signed_view;
                         const auto view = std::string(is_signed ? "$signed(" : "$unsigned(") +
                                           operand(value) + ")";
                         return "$unsigned(" + width + "'(" + view + "))";
                     };
-                    return width + "'((" + multiplyOperand(ops[0]) + " * " +
-                           multiplyOperand(ops[1]) + "))";
+                    return width + "'((" + sizedOperand(ops[0]) + " " +
+                           svBinaryOp(op.op) + " " + sizedOperand(ops[1]) + "))";
                 }
                 // BEIR width normalization can leave a bitwise operand wider
                 // than the operation result (for example after lowering a
