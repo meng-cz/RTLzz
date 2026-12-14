@@ -271,6 +271,52 @@ static void nestedLoopsAreUnrolledInsideOut() {
     expectContains(run.debug, "Add(1, 2)");
 }
 
+static void innerBoundUsesOuterIteration() {
+    auto top = baseTop();
+    auto inner = forStmt("j", 0, 0, {
+        assign(make_var("out", uint32Type()),
+               make_binary("+", make_var("i", uint32Type()),
+                           make_var("j", uint32Type()), uint32Type())),
+    });
+    inner->for_cond = make_binary("<", make_var("j", uint32Type()),
+                                  make_var("i", uint32Type()), boolType());
+    top.body.push_back(forStmt("i", 0, 3, {inner}));
+
+    auto run = runS5(top);
+    CHECK(run.result.summaries.size() == 4);
+    CHECK(run.result.summaries.front().iterations == 3);
+    CHECK(run.result.summaries[1].iterations == 2);
+    CHECK(run.result.summaries[2].iterations == 1);
+    CHECK(run.result.summaries[3].iterations == 0);
+    verifyNoLoopMetadata(run.result.program.value());
+    CHECK(countSubstring(run.debug, "assign out = ") == 3);
+    expectContains(run.debug, "Add(1, 0)");
+    expectContains(run.debug, "Add(2, 0)");
+    expectContains(run.debug, "Add(2, 1)");
+}
+
+static void clonedInnerLoopKeepsDynamicBreakAndContinue() {
+    auto top = baseTop();
+    top.params.insert(top.params.begin(), inputParam("stop", boolType()));
+    top.params.insert(top.params.begin(), inputParam("skip", boolType()));
+    auto inner = forStmt("j", 0, 0, {
+        ifStmt(make_var("stop", boolType()), {breakStmt()}),
+        ifStmt(make_var("skip", boolType()), {continueStmt()}),
+        assign(make_var("out", uint32Type()), make_var("j", uint32Type())),
+    });
+    inner->for_cond = make_binary("<", make_var("j", uint32Type()),
+                                  make_var("i", uint32Type()), boolType());
+    top.body.push_back(forStmt("i", 1, 3, {inner}));
+
+    auto run = runS5(top);
+    CHECK(run.result.summaries.size() == 3);
+    verifyNoLoopMetadata(run.result.program.value());
+    CHECK(countSubstring(run.debug, "decl __s5_loop_enable_") == 2);
+    CHECK(countSubstring(run.debug, "assign out = ") == 3);
+    expectContains(run.debug, "term branch stop ?");
+    expectContains(run.debug, "term branch skip ?");
+}
+
 static void loopDerivedVariableChainPropagatesAcrossBlocks() {
     auto top = baseTop();
     top.params.insert(top.params.begin(), inputParam("take", boolType()));
@@ -409,6 +455,8 @@ static void breakAndContinueInBranchesAreBothHandled() {
 int main() {
     simpleLoopUnrollsToLiteralIterations();
     nestedLoopsAreUnrolledInsideOut();
+    innerBoundUsesOuterIteration();
+    clonedInnerLoopKeepsDynamicBreakAndContinue();
     loopDerivedVariableChainPropagatesAcrossBlocks();
     nestedDynamicContinueAndBreakAreMasked();
     breakInLoopBodyKeepsExitPathAndRemovesBackedge();
