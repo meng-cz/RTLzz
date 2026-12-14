@@ -1279,7 +1279,13 @@ void replaceOperandDerived(Operand& operand,
                            std::uint64_t iteration_value) {
     auto value = operandDeltaValue(operand, state, analysis.var);
     if (value && value->loop_derived) {
-        operand = literalForDeltaValue(iteration_value, analysis, *value);
+        // The delta's type controls value folding. The use retains its lowered
+        // storage type and signed view so that later passes see the same operand.
+        auto literal = literalForDeltaValue(iteration_value, analysis, *value);
+        literal.type = operand.type;
+        literal.signed_view = operand.signed_view;
+        literal.debug_loc = operand.debug_loc;
+        operand = std::move(literal);
         return;
     }
     if (operand.kind == OperandKind::LValueRead) {
