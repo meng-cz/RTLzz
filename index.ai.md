@@ -1,63 +1,10 @@
 # RTLzz V2 Code Index
 
-本文档是当前代码树的逐文件索引。项目现在只保留 V2 编译路径：
+本索引仅收录 RTLzz 子项目 `src/` 目录下的 C++ 源文件和头文件。V2 编译流程如下。
 
 `S0 Clang18 AST -> S1 API norm -> S2 validate -> S3 statementize -> S4 CFG -> S5 unroll -> S6 inline -> S7 flatten -> S8 op norm -> S9 SSA -> S10 predicate -> S11 BEIR -> BEOPT -> optional automatic pipeline -> RTL (native or CIRCT HW/Comb/Seq)`
 
-## 回归测试流程
-
-总回归测试脚本：
-
-```bash
-source regression.sh
-```
-
-分别执行单项回归测试：
-
-```bash
-cmake -S . -B build
-cmake --build build --target predicate-expand -j2
-cmake --build build -j2
-git diff --check
-python3 scripts/differential_rtl.py testv2/fixtures/collection_ports.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/collection_ports.logic.cpp --top hls_main --cases 100 --circt
-python3 scripts/differential_rtl.py testv2/fixtures/int_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/flatten_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/controlflow_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/inline_misc.logic.cpp --top hls_main --cases 100
-
-# 流水线回归：每个用例验证 1–8 个内部寄存器级，外部采样延迟为 N+1。
-for src in testv2/fixtures/pipeline_misc/*.logic.cpp; do
-  for stages in {1..8}; do
-    python3 scripts/differential_rtl.py "$src" --top hls_main --cases 100 --latency "$stages"
-    python3 scripts/differential_rtl.py "$src" --top hls_main --cases 100 --latency "$stages" --circt
-  done
-done
-
-# 真实硬件模块摘出的组合逻辑 example 回归；每个文件使用一个 LogicSubModule_* top。
-for src in testv2/example/*.logic.cpp; do
-  python3 scripts/differential_rtl.py "$src" --top 'LogicSubModule_*' --cases 100
-done
-```
-
-`scripts/differential_rtl.py` 通过 `predicate-expand --format portmeta` 获取端口元数据，通过 `--format rtl` 获取 RTL，然后使用 C++ oracle 与 Verilator 做随机输入差分。`testv2/example/*.logic.cpp` 中的每个输入文件代表一个从真实硬件中摘出的模块组合逻辑函数，使用目标函数名通配 `--top 'LogicSubModule_*'` 对每个 example 进行 RTL-DIFF 差分验证。
-
-`testv2/fixtures/collection_ports.logic.cpp` 模拟 LINKEDLIST 到 MAP 的组合逻辑。覆盖头尾端口偏移、默认及显式模板参数、条件写入、结构体位段拆装和 72 位哈希。主项目负责验证跨周期的存储行为。
-
-除非明确指定，不然不需要运行或增加单元测试。
-
-## Build And Entry
-
-### `CMakeLists.txt`
-- 配置 C++17、libclang、`predicate-expand-objects` object library、`predicate-expand` CLI。
-- 自动发现 `src/**/*.cpp` 作为编译器实现源文件。
-- 自动发现 `testv2/*.cpp`，按文件名生成测试可执行文件并输出到 `build/testv2/`。
-
-### `main/main.cpp`
-- CLI 参数解析入口。
-- `--release` / `-r` 仅用于 RTL 输出，禁用调试文件及失败快照，优先于显式 debug 文件选项。
-- 读取输入源文件，组装 `rtlzz::CompileOptions`。支持 `--latency N` / `--clock-name NAME`；运算成本和时序容差通过 API 配置。
-- 支持 `--format rtl|beir|portmeta`，并转发 `--top`、`--vullib`、`--unroll-limit`、`--beopt`、`--clang-arg`。
+## Public API
 
 ### `src/rtlzz.hpp`
 - 公开 API 声明；实现和内部配置转换位于 `src/rtlzz.cpp`，公开头文件仅依赖标准库。
@@ -111,6 +58,28 @@ done
 
 `src/pipelinev2/PipelineV2.cpp` 使用 `src/s0clang18/s018bridge.cpp` 的 `buildS0ProgramWithClang18` 进入生产流水线。`src/s0clang18/s014init.cpp` 处理显式 `{}`、聚合和数组初始化，保留无初始化器声明的区别；S7 将显式空构造展平为各叶子的零赋值。
 
+| 文件 | 职责 |
+| --- | --- |
+| `src/s0clang18/s0clang18.hpp` | 定义前端分步执行选项、阶段编号和中间状态。 |
+| `src/s0clang18/s001session.hpp` / `src/s0clang18/s001session.cpp` | 建立 Clang 解析会话，管理 AST 和源码上下文。 |
+| `src/s0clang18/s002sourceloc.hpp` / `src/s0clang18/s002sourceloc.cpp` | 将源码位置和范围转换为调试位置。 |
+| `src/s0clang18/s003ports.hpp` / `src/s0clang18/s003ports.cpp` | 收集端口 pragma 和全局端口声明。 |
+| `src/s0clang18/s004top.hpp` / `src/s0clang18/s004top.cpp` | 匹配并选择顶层函数。 |
+| `src/s0clang18/s005semantic.hpp` / `src/s0clang18/s005semantic.cpp` | 按 Clang 声明建立语义实体索引。 |
+| `src/s0clang18/s006type.hpp` / `src/s0clang18/s006type.cpp` | 将 Clang 类型转换为前端类型。 |
+| `src/s0clang18/s007consteval.hpp` / `src/s0clang18/s007consteval.cpp` | 求值常量、整数和布尔表达式。 |
+| `src/s0clang18/s008record.hpp` / `src/s0clang18/s008record.cpp` | 收集结构体字段和构造函数信息。 |
+| `src/s0clang18/s009reachability.hpp` / `src/s0clang18/s009reachability.cpp` | 构建从顶层函数可达的调用图。 |
+| `src/s0clang18/s010templates.hpp` / `src/s0clang18/s010templates.cpp` | 解析函数模板特化及其参数绑定。 |
+| `src/s0clang18/s011lambdas.hpp` / `src/s0clang18/s011lambdas.cpp` | 识别 lambda 捕获及其来源。 |
+| `src/s0clang18/s012expr.hpp` / `src/s0clang18/s012expr.cpp` | 构建表达式和左值节点。 |
+| `src/s0clang18/s013stmt.hpp` / `src/s0clang18/s013stmt.cpp` | 构建语句、复合语句和函数体。 |
+| `src/s0clang18/s014init.hpp` / `src/s0clang18/s014init.cpp` | 区分初始化形式并构建聚合初始化。 |
+| `src/s0clang18/s015calls.hpp` / `src/s0clang18/s015calls.cpp` | 绑定普通调用、成员调用和内置 API。 |
+| `src/s0clang18/s016portlift.hpp` / `src/s0clang18/s016portlift.cpp` | 分析全局端口依赖并提升为隐式参数。 |
+| `src/s0clang18/s017validate.hpp` / `src/s0clang18/s017validate.cpp` | 校验前端 AST 并收集诊断。 |
+| `src/s0clang18/s018bridge.hpp` / `src/s0clang18/s018bridge.cpp` | 组织 Clang 前端各阶段，生成 S0Program。 |
+
 ## S0 compatibility AST / native builder
 
 以下 native builder 入口仍供兼容与阶段测试使用，生产编译入口使用上述 Clang18 前端。
@@ -143,9 +112,6 @@ done
 ### `src/s0ast/S0VulOpRecognizer.cpp`
 - 识别 fixint 相关 API/operator surface form，供 S0 AST builder 构造 V2 AST。
 
-### `src/s0ast/checklist*.md`
-- S0 子阶段语义确认记录。
-
 ## S1 API Normalization
 
 ### `src/s1apinorm/S1NormedAST.h`
@@ -158,9 +124,6 @@ done
 - 将 Int API call lowering 为 S1 hardware op。
 - 将所有变量声明规范化为单纯 `Decl`，并按原 init 形式追加 assign/construct/call 等语义节点。
 
-### `src/s1apinorm/checklist.md`
-- S1 语义确认记录。
-
 ## S2 Validate
 
 ### `src/s2validate/S2Validate.h`
@@ -169,9 +132,6 @@ done
 ### `src/s2validate/S2Validate.cpp`
 - 校验 V2 支持的 C++ 子集。
 - 检查名字、作用域、调用解析、helper/lambda/struct metadata、递归、非法参数和非法引用/指针/aggregate 端口。
-
-### `src/s2validate/checklist.md`
-- S2 语义确认记录。
 
 ## S3 Statementize
 
@@ -182,9 +142,6 @@ done
 ### `src/s3statementize/S3Statementize.cpp`
 - 提升复杂表达式中的 call、副作用、构造和求值顺序敏感表达式。
 - 生成显式临时变量和顺序 statement，附加 operand-level signed view。
-
-### `src/s3statementize/checklist.md`
-- S3 语义确认记录。
 
 ## S4 CFG
 
@@ -199,9 +156,6 @@ done
 ### `src/s4cfg/S4LowerFunctionExits.cpp`
 - 统一函数 return value slot 和 return exit。
 
-### `src/s4cfg/checklist.md`
-- S4 语义确认记录。
-
 ## S5 Unroll
 
 ### `src/s5unroll/S5Unroll.h`
@@ -211,9 +165,6 @@ done
 - 静态分析并完全展开当前硬件子集支持的循环。
 - 支持 pre-test/post-test loop、nested loop、dynamic continue，以及 dynamic break 的 enable-flag masking。
 - clone loop body 时为声明变量重新分配 function 内唯一 symbol id。
-
-### `src/s5unroll/checklist.md`
-- S5 语义确认记录。
 
 ## S6 Inline
 
@@ -225,9 +176,6 @@ done
 - 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。
 - 参数重新绑定时保留扩宽 cast 的源 signed view，确保 builtin 有符号字段到更宽整数的符号扩展；等宽／窄化 cast 继续按位复制／截断。
 - `ConstRef` 的 lvalue 实参直接绑定为 caller lvalue alias；全局输入端口提升出的只读聚合参数不会在每个 helper 调用点复制并于 S7 重复展平。rvalue const-ref 仍创建独立存储。
-
-### `src/s6inline/checklist.md`
-- S6 语义确认记录。
 
 ## S7 Flatten
 
@@ -242,9 +190,6 @@ done
 - leaf-symbol 计数使用无溢出的 `size_t` 边界判断；默认仅受地址空间与内部 `SymbolId` 表示范围约束。
 - 维护输入/输出端口的原始数组形态和展开后的 leaf signal 列表。
 
-### `src/s7flatten/checklist.md`
-- S7 语义确认记录。
-
 ## S8 Operation Normalize
 
 ### `src/s8opnorm/S8Norm.h`
@@ -255,12 +200,9 @@ done
 - 将字面常量解析为 `vector<uint64_t> + valid_width`。
 - 对常量除数 div/mod 做 lowering；二次幂转截取/移位，其他常量使用乘法/移位序列。
 
-### `src/s8opnorm/S81StateUpgrade.hpp/.cpp`
+### `src/s8opnorm/S81StateUpgrade.hpp` / `src/s8opnorm/S81StateUpgrade.cpp`
 - S8 结束、S9 SSA 前的分支局部组合计算提升：从最深分支向外处理，复制定义为带 `__s81_state_up_` 前缀的新临时信号，并递归重命名单前驱后代中的使用。
 - 仅提升无副作用、总定义的 Assign/静态组合 Op；动态读写、数组查找、端口写入、重定义或跨分支合流可见的值均保守保留在原分支中。
-
-### `src/s8opnorm/checklist.md`
-- S8 语义确认记录。
 
 ## S9 SSA
 
@@ -270,9 +212,6 @@ done
 ### `src/s9ssa/S9SSA.cpp`
 - 对 S8 scalar CFG 做 SSA conversion。
 - 插入/表示 phi 或等价 merge，拆分 lookup write 到逐元素 mux/guarded value。
-
-### `src/s9ssa/checklist.md`
-- S9 语义确认记录。
 
 ## S10 Predicate
 
@@ -284,9 +223,6 @@ done
 - 内部包含只读 verify/simplify 子阶段，检查 S10 输出结构一致性。
 - 只读校验中的布尔表达式通过稳定节点 ID 规范化 `And/Or`、hash-consing 复用节点；结构等价比较缓存节点对，蕴含缓存先于结构比较和 BDD 查询，以避免深层共享 guard DAG 的指数重复遍历。
 
-### `src/s10predicate/checklist.md`
-- S10 语义确认记录。
-
 ## S11 BEIR
 
 ### `src/s11beir/S11BEIR.h`
@@ -296,9 +232,6 @@ done
 - 将 S10 value graph 直接构造成 `beir::Program`。
 - 恢复 V2 端口 metadata，数组端口保持 BEIR 原生 array port 形态。
 - 将 lookup 转为 BEIR array lookup，保留后端识别常量查找表的机会。
-
-### `src/s11beir/checklist.md`
-- S11 结构差异和语义确认记录。
 
 ## Backend BEIR And RTL
 
@@ -324,12 +257,12 @@ done
 
 ### `src/backend/beopt_boolean.hpp`
 - 输入关系证明后保存内存快照；AIG 优化完成、真值表之前单独拓扑重建一轮，按稳定输入标识重传播蕴含/互斥关系并化简，不重复证明。
-- Boolean DAG 构建后证明输入之间的互斥、蕴含、等价/互补关系：先用比较运算符规则证明常量 Eq/Ne 等关系，一般输入对不设对数上限，按三级驱动锥公共信号索引筛选，并使用叶子比较约束的局部布尔枚举证明；支持共享操作数的六种比较、交换操作数及无符号常量阈值关系。关系随重建共享，用于 AND/OR 常量化、冗余条件删除及等价输入合并；未知结果不改写。预算及 FPU 验证见 [`testv2/bool_input_relations.md`](testv2/bool_input_relations.md)。
+- Boolean DAG 构建后证明输入之间的互斥、蕴含、等价/互补关系：先用比较运算符规则证明常量 Eq/Ne 等关系，一般输入对不设对数上限，按三级驱动锥公共信号索引筛选，并使用叶子比较约束的局部布尔枚举证明；支持共享操作数的六种比较、交换操作数及无符号常量阈值关系。关系随重建共享，用于 AND/OR 常量化、冗余条件删除及等价输入合并；未知结果不改写。
 - 局部代数扫描后、真值表前执行最多 3 轮 AIG 重建和平衡：AND/补边统一表示常量、反相及 OR；拓扑重建传播常量和合并相同表达式。仅展开单扇出、非输出边界区域（深度最多 8、叶子最多 64），按到达深度优先合并，仅接受严格降深的平衡改写。
 - DAG 导入后、真值表前增加最多 4 轮拓扑扫描，检查深度 3 驱动锥的幂等、互补及吸收模式，无变化提前退出；复用常量/互补项/MUX 规则，XOR 统一输入极性并化简互补数据臂。补边直接实现双重否定、德摩根归一化，避免双向展开。
 - 所有标量一位信号统一导入多输入、多输出 AND/补边 DAG；Assign、NOT、AND/OR/XOR、一位 Eq/Ne、ITE 和合法 Case 导入为内部逻辑，Case 保留首真优先语义。多位操作产生的一位结果及不支持的操作作为不透明输入，外部消费者和可观察端口标为输出。
 - 图内执行常量传播、规范化结构共享及有界局部代数化简；单扇出且不跨输出边界的局部区域进行精确真值表改写，最多 16 输入、8 层、256 个内部节点，全 pass 真值表分析预算为 268435456 个行/节点工作单位，仅接受 AND 节点数下降的替换。
-- 统一重建各输出并再次合并共享结构，只发射可达节点；尽量复用原有信号避免重复运行不断生成临时节点。pass 自带 BEIR DCE，不依赖外部 CSE/Constant/DCE 开关。实现及边界约束见 [`boolnorm.md`](boolnorm.md)。
+- 统一重建各输出并再次合并共享结构，只发射可达节点；尽量复用原有信号避免重复运行不断生成临时节点。pass 自带 BEIR DCE，不依赖外部 CSE/Constant/DCE 开关。
 
 ### `src/backend/beopt_assign_chains.hpp`
 - assignment chain 简化。
@@ -342,7 +275,6 @@ done
 
 ### `src/backend/beopt_predicate.hpp`
 - predicate/guard 相关 BEIR 优化。
-- 当前下沉流程、预算覆盖范围及静态性能风险见 [`sinkpred.md`](sinkpred.md)。
 - `PredicateRelations::implies/isExclusive` 对调用者统一返回 Proven/Unknown；详细查询另区分 Proven、Counterexample 和 ResourceLimit。SAT/DPLL 证明按单次查询实际可达的公式和原子数限制资源，超限只使该查询返回 Unknown，不停止后续节点或更小子树的证明。
 - 下沉从候选 Ite 沿消费者遍历至首个 Ite 数据臂，逐使用位置收集启用条件，要求全部条件蕴含候选 guard 的同一极性。直接输出、条件端口、Case/Call 边界保守放弃；候选及消费者边遍历预算在分析期间生效，超限不授权改写。按驱动图逆拓扑顺序处理 Ite，成功后立即提交 Assign、更新 use 边并清空证明缓存，使上游候选能穿过已消除的下游选择；不再调用全路径 demand-context/support 分析。
 
