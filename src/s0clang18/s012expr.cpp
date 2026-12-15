@@ -848,6 +848,19 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
         }
         auto fixint = buildFixintFreeCallExpr(context, call);
         if (fixint.expr || !fixint.diagnostics.empty()) return fixint;
+        // A constexpr library helper may have no reachable RTL definition.
+        // Fold only side-effect-free integer calls that Clang can evaluate.
+        const auto* callee = call->getDirectCallee();
+        if (callee && callee->isConstexpr() && expr->getType()->isIntegerType() &&
+            !expr->getType()->isBooleanType()) {
+            if (auto value = evaluateIntegerLiteralText(context, expr)) {
+                ExprBuildResult result;
+                result.expr = attachLoc(pred::v2::make_literal(
+                                            *value, exprType(context, expr, loc)),
+                                        loc);
+                return result;
+            }
+        }
         return buildCallExpr(context, call);
     }
 
