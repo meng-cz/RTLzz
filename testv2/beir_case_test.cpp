@@ -288,12 +288,15 @@ static void rtlEmission() {
     Program program;
     program.function_name = "case_test";
     auto condition = signal(program, "condition", 1);
-    auto root = caseNode(program, {condition, literal(1, 8), literal(2, 8)}, 8);
+    auto root = caseNode(program, {condition, literal(2, 8),
+                                   condition, literal(1, 8), literal(2, 8)}, 8);
     program.outputs.push_back(root.text);
     const std::string rtl = pred::rtlgen::emitSystemVerilog(program);
     CHECK(rtl.find("always_comb begin") != std::string::npos);
-    CHECK(rtl.find("case (1'b1)") != std::string::npos);
-    CHECK(rtl.find("default:") != std::string::npos);
+    const auto first = rtl.find("if (condition) " + root.text + " = 8'h2;");
+    const auto later = rtl.find("else if (condition) " + root.text + " = 8'h1;");
+    CHECK(first != std::string::npos && later != std::string::npos && first < later);
+    CHECK(rtl.find("else " + root.text + " = 8'h2;") != std::string::npos);
     CHECK(emitText(program).find("driver case") != std::string::npos);
 }
 

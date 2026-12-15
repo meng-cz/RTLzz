@@ -836,8 +836,9 @@ private:
         const auto& fallback = op.operands.back();
         const auto fallback_expr = resizeExpr(operand(fallback), widthOf(fallback.type),
                                               widthOf(signal.type), false);
-        os << "    always_comb begin" << debugComment(op.debug) << "\n"
-           << "        unique case (1'b1)\n";
+        // BEIR Case has first-match semantics, including arms that assign
+        // the fallback value. Do not assert exclusivity for its guards.
+        os << "    always_comb begin" << debugComment(op.debug) << "\n";
         for (std::size_t branch = 0; branch < beir::caseBranchCount(op); ++branch) {
             const auto& condition = op.operands[branch * 2];
             const auto& value = op.operands[branch * 2 + 1];
@@ -846,13 +847,12 @@ private:
             }
             const auto value_expr = resizeExpr(operand(value), widthOf(value.type),
                                                widthOf(signal.type), false);
-            if (value_expr == fallback_expr) continue;
-            os << "            " << operand(condition) << ": " << sig(signal.id)
+            os << (branch == 0 ? "        if (" : "        else if (")
+               << operand(condition) << ") " << sig(signal.id)
                << " = " << value_expr << ";\n";
         }
-        os << "            default: " << sig(signal.id) << " = "
+        os << "        else " << sig(signal.id) << " = "
            << fallback_expr << ";\n"
-           << "        endcase\n"
            << "    end\n";
     }
 
