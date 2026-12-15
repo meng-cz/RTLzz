@@ -19,6 +19,8 @@ cmake -S . -B build
 cmake --build build --target predicate-expand -j2
 cmake --build build -j2
 git diff --check
+python3 scripts/differential_rtl.py testv2/fixtures/collection_ports.logic.cpp --top hls_main --cases 100
+python3 scripts/differential_rtl.py testv2/fixtures/collection_ports.logic.cpp --top hls_main --cases 100 --circt
 python3 scripts/differential_rtl.py testv2/fixtures/int_misc.logic.cpp --top hls_main --cases 100
 python3 scripts/differential_rtl.py testv2/fixtures/flatten_misc.logic.cpp --top hls_main --cases 100
 python3 scripts/differential_rtl.py testv2/fixtures/controlflow_misc.logic.cpp --top hls_main --cases 100
@@ -39,6 +41,8 @@ done
 ```
 
 `scripts/differential_rtl.py` 通过 `predicate-expand --format portmeta` 获取端口元数据，通过 `--format rtl` 获取 RTL，然后使用 C++ oracle 与 Verilator 做随机输入差分。`testv2/example/*.logic.cpp` 中的每个输入文件代表一个从真实硬件中摘出的模块组合逻辑函数，使用目标函数名通配 `--top 'LogicSubModule_*'` 对每个 example 进行 RTL-DIFF 差分验证。
+
+`testv2/fixtures/collection_ports.logic.cpp` 模拟 LINKEDLIST 到 MAP 的组合逻辑。覆盖头尾端口偏移、默认及显式模板参数、条件写入、结构体位段拆装和 72 位哈希。主项目负责验证跨周期的存储行为。
 
 除非明确指定，不然不需要运行或增加单元测试。
 
