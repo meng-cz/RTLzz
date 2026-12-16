@@ -91,6 +91,32 @@ static void testTradeoff() {
     CHECK(zero_cost.report.register_bits == 1);
 }
 
+static void testPortStages() {
+    Program p; p.function_name = "anchored";
+    auto data = input(p, "data", 8);
+    auto response = input(p, "response", 8);
+    output(p, "argument", data);
+    output(p, "result", response);
+    pipeline::Options options;
+    options.register_stages = 4;
+    options.port_stages = {{"argument", 2}, {"response", 2}};
+    auto scheduled = pipeline::build(p, options);
+    CHECK(scheduled.stages[data] == 0);
+    CHECK(scheduled.stages[response] == 2);
+    CHECK(scheduled.stages[p.ports[2].element_nodes.front()] == 2);
+    CHECK(scheduled.stages[p.ports[3].element_nodes.front()] == 4);
+    CHECK(scheduled.report.register_bits == 32);
+    pipeline::validateProgram(scheduled);
+    for (auto bad : {std::pair{"unknown", 0}, {"data", -1}, {"argument", 5}, {"result", 1}}) {
+        auto invalid = options;
+        invalid.port_stages[bad.first] = bad.second;
+        bool rejected = false;
+        try { pipeline::build(p, invalid); }
+        catch (const std::runtime_error&) { rejected = true; }
+        CHECK(rejected);
+    }
+}
+
 static void testAlignment() {
     Program p; p.function_name = "align";
     auto a = input(p, "a", 8), b = input(p, "b", 8);
@@ -237,7 +263,7 @@ int main(int argc, char** argv) {
         else artifact = argv[i];
     }
 
-    testTradeoff(); testAlignment(); testApiAndErrors(compare_backends);
+    testTradeoff(); testPortStages(); testAlignment(); testApiAndErrors(compare_backends);
     if (!artifact.empty()) emitBodyTestbench(artifact);
     std::cout << "pipeline tests passed\n";
 }

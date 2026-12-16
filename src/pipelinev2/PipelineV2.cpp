@@ -563,7 +563,8 @@ PipelineResult compile(const PipelineConfig& config) {
         };
 
         PipelineResult result;
-        if (config.pipeline && (config.pipeline->register_stages > 0 || config.pipeline->reset_enabled || !config.pipeline->input_valid_name.empty())) {
+        if (config.pipeline && (config.pipeline->register_stages > 0 || config.pipeline->reset_enabled ||
+                                !config.pipeline->input_valid_name.empty() || !config.pipeline->port_stages.empty())) {
             if (config.progress_callback) config.progress_callback("RTLzz pipeline scheduling and register materialization");
             result.pipeline_program = pipeline::build(beir_program, *config.pipeline);
             result.pipeline_report = result.pipeline_program->report;

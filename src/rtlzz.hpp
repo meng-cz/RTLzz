@@ -163,6 +163,9 @@ struct CompileOptions {
     std::string reset_name = "rstn";
     bool reset_active_low = true;
     std::map<std::string, std::vector<std::uint64_t>> input_reset_values;
+    // Override ordinary input (0) and output (register_stages) placement.
+    // All elements of a port share a zero-based combinational stage.
+    std::map<std::string, int> port_stages;
 };
 
 struct CompileResult {

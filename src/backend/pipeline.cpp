@@ -88,12 +88,13 @@ struct Graph {
     std::vector<NodeId> order;
     std::vector<std::vector<NodeId>> users;
     std::vector<bool> live, input, output, constant;
+    std::vector<int> fixed;
     std::vector<double> costs;
 
     Graph(const beir::Program& program, const Options& options)
         : p(program), last(options.register_stages), users(p.signals.size()),
           live(p.signals.size()), input(live.size()), output(live.size()),
-          constant(live.size()), costs(live.size()) {
+          constant(live.size()), fixed(live.size(), -1), costs(live.size()) {
         if (!options.input_valid_name.empty()) {
             for (const auto& port : p.ports) {
                 if (port.name != options.input_valid_name && port.name != options.output_valid_name) continue;
@@ -107,14 +108,25 @@ struct Graph {
                 throw std::runtime_error("pipeline: unknown valid port");
         }
         std::vector<NodeId> pending;
+        auto anchors = options.port_stages;
         for (const auto& port : p.ports) {
+            int stage = port.direction == PortDirection::Input ? 0 : last;
+            if (auto it = anchors.find(port.name); it != anchors.end()) {
+                if (it->second < 0 || it->second > last || port.name == options.input_valid_name ||
+                    port.name == options.output_valid_name)
+                    throw std::runtime_error("pipeline: invalid stage anchor for port " + port.name);
+                stage = it->second;
+                anchors.erase(it);
+            }
             for (auto id : port.element_nodes) {
                 p.signal(id);
+                fixed[id] = stage;
                 if (port.direction == PortDirection::Input) input[id] = true;
                 if (port.direction == PortDirection::Output) output[id] = true;
                 pending.push_back(id);
             }
         }
+        if (!anchors.empty()) throw std::runtime_error("pipeline: unknown stage anchor port " + anchors.begin()->first);
         while (!pending.empty()) {
             auto id = pending.back(); pending.pop_back();
             const auto& s = p.signal(id);
@@ -165,26 +177,29 @@ struct Graph {
         }
     }
 
-    // Earliest feasible placement under a cost cap, with output sinks fixed at N.
+    // Earliest placement under a cost cap. An anchored sink is a deadline
+    // for its entire fan-in, including anchored response inputs.
     bool schedule(double cap, std::vector<int>& stage) const {
         stage.assign(live.size(), 0);
         std::vector<double> arrival(live.size());
         for (auto id : order) {
+            if (fixed[id] >= 0) stage[id] = fixed[id];
             if (input[id] || constant[id]) continue;
             const auto& op = *p.signal(id).driver;
             int s = 0;
             for (const auto& v : op.operands) if (v.kind == OperandKind::Symbol && !constant[v.node])
                 s = std::max(s, stage[v.node]);
-            if (output[id]) s = last;
+            if (fixed[id] >= 0) {
+                if (s > fixed[id]) return false;
+                s = fixed[id];
+            }
             double a = 0;
             for (const auto& v : op.operands) if (v.kind == OperandKind::Symbol && !constant[v.node] && stage[v.node] == s)
                 a = std::max(a, arrival[v.node]);
             if (a + costs[id] > cap) { ++s; a = 0; }
-            if (s > last || costs[id] > cap) return false;
+            if (s > last || costs[id] > cap || (fixed[id] >= 0 && s != fixed[id])) return false;
             stage[id] = s; arrival[id] = a + costs[id];
         }
-        // Constants have no transaction state; output wiring still belongs to N.
-        for (auto id : order) if (output[id] && constant[id]) stage[id] = last;
         return true;
     }
 
@@ -192,8 +207,7 @@ struct Graph {
         Report r; r.stage_delays.assign(static_cast<std::size_t>(last) + 1, 0);
         std::vector<double> arrival(live.size());
         for (auto id : order) {
-            if (stage[id] < 0 || stage[id] > last || (input[id] && stage[id] != 0) ||
-                (output[id] && stage[id] != last)) {
+            if (stage[id] < 0 || stage[id] > last || (fixed[id] >= 0 && stage[id] != fixed[id])) {
                 r.final_delay = std::numeric_limits<double>::infinity(); return r;
             }
             const auto& s = p.signal(id);
@@ -261,7 +275,7 @@ Program build(const beir::Program& program, const Options& options) {
     result.options = options;
     result.combinational = program;
     result.rtl_program = program;
-    if (!options.register_stages && !options.reset_enabled && options.input_valid_name.empty()) return result;
+    if (!options.register_stages && !options.reset_enabled && options.input_valid_name.empty() && options.port_stages.empty()) return result;
     Graph g(program, options);
     if (g.valid_input != kInvalidNodeId) result.valid_nodes.push_back(g.valid_input);
     auto connect_valid_output = [&]() {
@@ -274,7 +288,7 @@ Program build(const beir::Program& program, const Options& options) {
         addDebugMessage(output.debug, "backend-owned pipeline valid output");
     };
     if (!options.register_stages) {
-        if (options.reset_enabled || !result.valid_nodes.empty()) {
+        if (options.reset_enabled || !result.valid_nodes.empty() || !options.port_stages.empty()) {
             const auto& graph = g;
             result.stages.assign(program.signals.size(), 0);
             result.report = graph.evaluate(result.stages);
@@ -291,7 +305,7 @@ Program build(const beir::Program& program, const Options& options) {
     }
     if (!std::isfinite(upper)) throw std::runtime_error("pipeline: delay sum overflow");
     std::vector<int> baseline;
-    if (!g.schedule(upper, baseline)) throw std::runtime_error("pipeline: no feasible schedule");
+    if (!g.schedule(upper, baseline)) throw std::runtime_error("pipeline: no feasible schedule (backwards dependency between stage anchors)");
     // Monotonic earliest-stage feasibility; keep the feasible upper endpoint.
     for (int i = 0; i < 64 && lower < upper; ++i) {
         double middle = lower + (upper - lower) / 2;

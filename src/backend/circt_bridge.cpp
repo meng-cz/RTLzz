@@ -882,9 +882,11 @@ static Result emitSystemVerilogImpl(const beir::Program& program,
         const auto output = directory / "output.txt";
         const auto error = directory / "circt.stderr";
         writeFile(input, lowerer.lower());
+        // Preserve the widths chosen by BEOPT. comb-int-range-narrowing can
+        // truncate the carry of x + 9 to seven bits for an eight-bit input
+        // (coverage/capture_edges, x = 119), even on identical MLIR.
         const std::string command =
             "circt-opt --comb-assume-two-valued --canonicalize --cse "
-            "--comb-int-range-narrowing --canonicalize --cse "
             "--comb-overflow-annotating --comb-balance-mux --canonicalize --cse "
             "--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules "
             "--prettify-verilog --export-verilog " +

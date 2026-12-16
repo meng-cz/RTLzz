@@ -38,6 +38,10 @@ Five configurations per backend compare 32 inputs against C++:
 - `coverage/expression_edges` with and without optimizations, including sign preservation when narrowing folded constants
 - `pipeline_misc/arithmetic_mux_lookup` with two internal register boundaries
 
+Lite also checks all 256 inputs of `coverage/capture_edges` with default
+optimizations. At `x = 119`, the captured value `x + 9` reaches 128. Losing
+the carry changes `values[7]` from 846 to 718.
+
 The other configurations use `--lint-only` to validate metadata and run
 Verilator without compiling a simulator. Their logs start with `lint-`.
 Sampled tests in both levels start with six directed inputs covering extrema,

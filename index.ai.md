@@ -9,6 +9,7 @@
 ### `src/rtlzz.hpp`
 - 公开 API 声明；实现和内部配置转换位于 `src/rtlzz.cpp`，公开头文件仅依赖标准库。
 - 提供 `rtlzz::CompileOptions`、`rtlzz::CompileResult`、强类型 `PipelineOperation` 和 `PipelineReport`。
+- `CompileOptions::port_stages` 按端口名指定从 0 开始的计算级，未指定的输入、输出分别位于首级和末级。
 - 流水线配置直接展开于 `CompileOptions`：N 个内部寄存器级、时钟、相对运算成本和时序容差（默认 5%）；N=0 保留组合路径。可选 reset 配置指定名称、极性和输入初值；`input_valid_name` / `output_valid_name` 成对指定 bool 标量端口，输出由后端独占驱动。
 - `PipelineReport::output_reset_values` 按端口名返回低位 limb 在前的初值；数组按 row-major 顺序逐元素独立补齐 limb。
 - `CompileOptions::progress_callback` 是可选状态回调，逐阶段报告 frontend、逐轮报告 backend optimizer；未设置时 API 保持静默。
@@ -285,6 +286,7 @@
 
 ### `src/backend/pipeline.hpp` / `src/backend/pipeline.cpp`
 - 独立流水线 IR 保留组合 BEIR、节点阶段、物化图及寄存器 D/Q 边界表。
+- `Graph` 将端口级数固定在每个元素节点上。调度和代价评估均检查固定级数，拒绝未知端口、越界级数和逆向数据依赖。
 - 确定性搜索时序基准，并在相对时序容差硬约束内局部移动节点，减少实际寄存器总位数；不拆分单个运算。
 - 对齐数据、条件、索引和数组依赖，共享延迟链，常量不插寄存器；物化后不运行组合 BEOPT。
 - 数据物化后生成独立 valid 链，各数据寄存器由来源阶段 valid 使能，直接 valid 引用重定向至计算阶段节点；valid 每周期推进，报告包含完整链位数。
@@ -311,7 +313,7 @@
 - 原生 BEIR Case 输出为带完整 default 的 `always_comb unique case (1'b1)`，向 RTL 工具声明分支条件互斥；省略位宽适配后的赋值表达式与 default 完全相同的分支。
 
 ### `src/backend/circt_bridge.hpp` / `src/backend/circt_bridge.cpp`
-- 组合 BEIR 和物化后的 `pipeline::Program` 共用 Lowerer 及单一 `emitSystemVerilogImpl` 工具调用路径，生成 HW/Comb/Seq；已有组合优化之后执行 `--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules --prettify-verilog --export-verilog`。
+- 组合 BEIR 和物化后的 `pipeline::Program` 共用 Lowerer 及单一 `emitSystemVerilogImpl` 工具调用路径，生成 HW/Comb/Seq；保留 BEOPT 确定的运算位宽，避免二次范围收窄丢失进位。组合优化之后执行 `--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules --prettify-verilog --export-verilog`。
 - 寄存器 Q 预先登记，Seq 时序边界不按组合 Assign 展开；数组寄存器逐元素生成，Lookup/Assign 通过统一数组 SSA 解析访问 Q。控制端口显式收集并参加绑定／数组包装，支持同步复位、宽位初值和 valid 使能。
 - 支持标量组合运算、首真优先 Case、Aggregate-backed signal Lookup、动态位/片选择和动态位/片写入；module-body 端口绑定按 row-major 还原全部数组维度（包括单元素数组）；动态操作被 lower 为明确的组合选择网络。
 - `--circt` / `CompileOptions::use_circt` 显式启用。CIRCT 缺失、IR 不支持或优化失败均为编译错误，不回退 native emitter；非 release 调用保留输入 MLIR、导出输出和 stderr 以供诊断。

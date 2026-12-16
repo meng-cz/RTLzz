@@ -32,6 +32,7 @@ SMOKE = {
     FIXTURES / "collection_ports.logic.cpp": {""},
     FIXTURES / "int_misc.logic.cpp": {""},
     COVERAGE / "expression_edges.logic.cpp": {"", "-no-opt"},
+    COVERAGE / "capture_edges.logic.cpp": {""},
     PIPELINE / "arithmetic_mux_lookup.logic.cpp": {"-n2"},
 }
 BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
@@ -39,7 +40,7 @@ BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
 
 
 def configurations(source, full):
-    count = EXHAUSTIVE.get(source, 512) if full else 32
+    count = EXHAUSTIVE.get(source, 512) if full or source == COVERAGE / "capture_edges.logic.cpp" else 32
     if PIPELINE in source.parents:
         for depth in (range(9) if full else [0, 2, 3, 8]):
             options = ["--latency", str(depth)]
@@ -97,10 +98,10 @@ def cases(full, circt):
     if not full:
         sources.sort(key=lambda src: src not in SMOKE)
     for source in sources:
-        stimulus = "--exhaustive" if full and source in EXHAUSTIVE else "--edge-cases"
         label = str(source.relative_to(FIXTURES)).removesuffix(".logic.cpp").replace("/", "-")
         for suffix, count, options in configurations(source, full):
             simulate = full or suffix in SMOKE.get(source, ())
+            stimulus = "--exhaustive" if count == EXHAUSTIVE.get(source) else "--edge-cases"
             mode = ["--cases", str(count), stimulus] if simulate else ["--lint-only"]
             prefix = "" if simulate else "lint-"
             for backend in backends:
