@@ -720,8 +720,12 @@ inline int factsEffectiveWidth(const Signal& signal) {
 inline int literalEffectiveWidth(const Operand& operand) {
     int width = widthOf(operand.type);
     if (operand.kind != OperandKind::Literal) return width;
+    // A signed use can widen the literal again after operand normalization.
+    // Keep a leading zero on positive values (e.g. 900 needs 11 signed bits).
+    const bool signed_use = operand.signed_view || operand.constant.signed_view;
     for (int bit = width - 1; bit >= 0; --bit) {
-        if (getBit(operand.constant.limbs, bit)) return bit + 1;
+        if (getBit(operand.constant.limbs, bit))
+            return std::min(width, bit + 1 + static_cast<int>(signed_use));
     }
     return 1;
 }

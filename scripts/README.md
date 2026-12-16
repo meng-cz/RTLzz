@@ -5,7 +5,7 @@ commit**. Run the [script](../regression.sh) from the RTLzz directory.
 
 | Command | Coverage |
 | --- | --- |
-| `bash regression.sh` | Default lite smoke tests |
+| `bash regression.sh` | Default development checks across all designs |
 | `bash regression.sh full` | All smoke paths, stage tests and long simulations |
 | `bash regression.sh --help` | Options without building |
 
@@ -20,21 +20,29 @@ append `--no-circt` to either command. Before a version commit, run
 
 ## Lite
 
-Lite builds `predicate-expand` and the pipeline valid test. It checks the
-following paths with a fixed set of fixtures.
+Lite discovers every complete `*.logic.cpp` design in
+[`testv2/fixtures/`](../testv2/fixtures/). It builds `predicate-expand`
+and the three pipeline API tests. Both RTL backends run the same checks.
 
-- Compile control flow, aggregate flattening and inlining to BEIR using a
-  wildcard top and disabled optimizations. Inspect the unrolled `pick`
-  dependency graphs and the folded 128-bit RTL constant.
-- Compare the C++ and Verilator results for integer operations, wide values,
-  array ports, constrained templates and packed keys. Check the arithmetic,
-  mux and lookup pipeline at two internal register boundaries.
-- Exercise the pipeline API with and without reset, valid propagation,
-  module-body bindings and invalid configurations.
+| Path | Development checks |
+| --- | --- |
+| Combinational | Generate RTL with default optimizations and with `--beopt none` for every fixture |
+| Pipeline | Generate RTL at depths 0, 2, 3 and 8. Depth 3 uses a custom clock name |
+| Port metadata | Compare RTL port counts, bit widths and array dimensions against the metadata. Check pipeline depth, external latency and clock configuration |
+| Pipeline API | Check scheduling, alignment, reset values, valid propagation, module-body bindings and invalid configurations. Lint all three generated testbenches with timing enabled |
+| Compiler and harness | Check BEIR dependencies, the unrolled `pick` implementation, wildcard tops, language diagnostics and Python unit tests |
 
-Each differential run uses 32 inputs. Sampled tests in both levels start with six
-directed inputs covering extrema, the sign boundary and alternating low/high operands.
-The remaining inputs use seed 1. Both emitters receive the same inputs.
+Five configurations per backend compare 32 inputs against C++:
+
+- `collection_ports` and `int_misc` with default optimizations
+- `coverage/expression_edges` with and without optimizations, including sign preservation when narrowing folded constants
+- `pipeline_misc/arithmetic_mux_lookup` with two internal register boundaries
+
+The other configurations use `--lint-only` to validate metadata and run
+Verilator without compiling a simulator. Their logs start with `lint-`.
+Sampled tests in both levels start with six directed inputs covering extrema,
+the sign boundary and alternating low/high operands. The remaining inputs
+use seed 1. Both emitters receive the same inputs.
 
 ## Full
 
@@ -64,7 +72,11 @@ one backend and one optimization setting.
 | --- | --- | --- |
 | `int_operators` | All 2,048 | Two 4-bit operands and a 3-bit shift amount. Arithmetic, carry, four signedness combinations for products and ordering, equality, logic, reductions, oversized shifts, casts and overlapping bit updates |
 | `control_paths` | All 512 | An 8-bit control word and an enable. Bounded `while`, `do-while` and descending `for` loops, `break`, `continue`, early returns, switch fallthrough, name shadowing and side effects of short-circuit and conditional expressions |
-| `template_paths` | All 2,048 | An 8-bit value, a lane index and an inversion flag. Constrained templates, default arguments, `if constexpr`, generic and nested lambdas, aggregate initialization, array copies, references and dynamic reads |
+| `template_paths` | All 2,048 | An 8-bit value, a lane index and an inversion flag. Constrained templates, default arguments, `if constexpr`, generic and nested lambdas, aggregate initialization, array copies, overloaded helpers and nested calls with mutable and const references |
+| `loop_edges` | All 512 | Signed and reversed bounds, zero and single trips, non-unit steps, narrow counters with integer promotion and wraparound, crossing bit 63, nested exits and a guarded switch |
+| `expression_edges` | All 256 | Single evaluation of indexed assignments, right-before-left sequencing, reference binding, same-width signed and unsigned overloads, integer promotions, Boolean conversions, unary operators, signed comparisons and arithmetic shifts |
+| `capture_edges` | All 256 | Capture time for scalars, structs and arrays, mixed capture modes, shadowing, mutable closure state, nested calls and a fresh capture per iteration |
+| `aggregate_edges` | All 256 | Partial array and designated initialization, default members, multidimensional writes, aggregate copies, temporary reads, signed enums, a switch without a default and a constant lookup table |
 | `builtin_operators` | 512 | Builtin unsigned arithmetic, all ten compound assignments, prefix and postfix updates, narrowing and widening casts, constant division and remainder |
 | `word_boundaries` | 512 | 65-bit operands, a 129-bit signed extension, arithmetic and logical shifts, and static and dynamic updates across word boundaries in a 130-bit result |
 
@@ -91,7 +103,8 @@ python3 scripts/differential_rtl.py testv2/fixtures/coverage/int_operators.logic
 
 ## Logs and reproduction
 
-The runner builds in `build/` and uses up to six parallel jobs by default.
+The runner builds in `build/`. By default it uses up to eight parallel jobs
+for lite and six for full, limited by the detected CPU count.
 Set `RTLZZ_JOBS=2` to reduce parallelism. Each test writes its commands and
 output to `build/regression/<level>/<name>.log`. The summary lists failed
 logs. A build or test failure returns a nonzero status. Invalid options return 2.
@@ -118,6 +131,7 @@ Full discovers standalone C++ tests directly in `testv2/` and
 stage-specific inputs and expected errors in `testv2/unit_fixtures/`.
 
 Put complete `hls_main` designs with explicit port pragmas under
-`testv2/fixtures/`. Full discovers `*.logic.cpp` recursively. Place designs
+`testv2/fixtures/`. Both levels discover `*.logic.cpp` recursively. Place designs
 for the continuous latency sweep under `testv2/fixtures/pipeline_misc/`.
-Keep the lite selection in [regression.py](regression.py) small.
+Add a design to `SMOKE` in [regression.py](regression.py) only when a
+short differential run covers behavior that lint cannot check.

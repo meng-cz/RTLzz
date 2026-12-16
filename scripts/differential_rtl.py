@@ -8,6 +8,7 @@ The script:
   3. builds a Verilator C++ testbench around the generated RTL,
   4. compares RTL outputs against the C++ oracle for random inputs.
 
+With --lint-only, check port metadata and lint the RTL without building simulators.
 With --latency N, insert N internal register boundaries and send all cases in a
 single continuous simulation. Model external input-register Q updates after
 edges and output-register D captures before edges; compare transaction k at
@@ -23,6 +24,7 @@ import argparse
 from collections import Counter
 import itertools
 import json
+import math
 import re
 import random
 import signal
@@ -590,8 +592,16 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
                        r"\s*\((.*?)\);", text, re.S)
     if not header:
         raise RuntimeError(f"cannot find RTL port header for {top}")
+    # The emitters use literal ranges. Packed dimensions precede the name,
+    # unpacked dimensions follow it. CIRCT can share a packed type across names.
+    def dimensions(text: str) -> list[int]:
+        return [abs(int(a) - int(b)) + 1 for a, b in
+                re.findall(r"\[\s*(\d+)\s*:\s*(\d+)\s*\]", text)]
+
     actual: dict[str, list[str]] = {"Input": [], "Output": []}
+    shapes = {}
     direction = None
+    width = 1
     for declaration in header.group(1).split(","):
         explicit = re.match(r"\s*(input|output)\b", declaration)
         if explicit:
@@ -599,6 +609,9 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
         name = re.search(r"([A-Za-z_][A-Za-z0-9_$]*)\s*(?:\[[^]]+\]\s*)*$", declaration)
         if direction is None or not name:
             raise RuntimeError(f"unrecognized RTL port declaration: {declaration.strip()}")
+        if explicit:
+            width = math.prod(dimensions(declaration[:name.start(1)]))
+        shapes[name.group(1)] = (width, dimensions(declaration[name.end(1):]))
         actual[direction].append(name.group(1))
     names: dict[str, str] = {}
     for direction in actual:
@@ -608,6 +621,13 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
         if len(expected) != len(actual[direction]):
             raise RuntimeError(f"RTL {direction} port count mismatch: expected {len(expected)}, got {len(actual[direction])}")
         names.update(zip(expected, actual[direction]))
+    for port in program["ports"]:
+        t = port["type"]
+        expected_shape = (type_width(t), t.get("array_dims", []))
+        actual_shape = shapes[names[port["name"]]]
+        if expected_shape != actual_shape:
+            raise RuntimeError(f"RTL port shape mismatch for {port['name']}: "
+                               f"expected {expected_shape}, got {actual_shape}")
     return names
 
 
@@ -857,6 +877,8 @@ def main() -> int:
         metavar="NAME=MIN:MAX",
         help="constrain a raw input element; may be repeated and overrides the manifest",
     )
+    ap.add_argument("--lint-only", action="store_true",
+                    help="validate port metadata and run Verilator lint without simulation")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     if args.latency is not None and args.latency < 0:
@@ -890,6 +912,12 @@ def main() -> int:
         check_pipeline_metadata(program, args.latency, args.clock_name)
         write_guards = write_data_guards(program)
         resolved_top = program.get("function", args.top)
+        port_names = rtl_port_names(resolved_top, program, rtl.read_text())
+        if args.lint_only:
+            run([args.verilator, "--lint-only", "--sv", "--top-module",
+                 sanitize_identifier(resolved_top), str(rtl)], cwd=work)
+            print(f"PASS port metadata and RTL lint for {source}")
+            return 0
         try:
             input_config = args.input_config.resolve() if args.input_config else None
             input_ranges = manifest_input_ranges(input_config, source)
@@ -920,7 +948,7 @@ def main() -> int:
         rtl_tb_cpp = work / "rtl_tb.cpp"
         rtl_input_order = generate_verilator_harness(
             resolved_top, program, rtl_tb_cpp, stream=stream,
-            port_names=rtl_port_names(resolved_top, program, rtl.read_text()))
+            port_names=port_names)
         if rtl_input_order != oracle_input_order:
             raise RuntimeError(
                 f"input order mismatch: rtl={rtl_input_order} oracle={oracle_input_order}"

@@ -60,7 +60,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/s0clang18/s0clang18.hpp` | 定义前端分步执行选项、阶段编号和中间状态。 |
+| `src/s0clang18/s0clang18.hpp` | 定义前端分步执行选项、阶段编号和中间状态，生成 lambda 捕获参数及其传递方式。 |
 | `src/s0clang18/s001session.hpp` / `src/s0clang18/s001session.cpp` | 建立 Clang 解析会话，管理 AST 和源码上下文。 |
 | `src/s0clang18/s002sourceloc.hpp` / `src/s0clang18/s002sourceloc.cpp` | 将源码位置和范围转换为调试位置。 |
 | `src/s0clang18/s003ports.hpp` / `src/s0clang18/s003ports.cpp` | 收集端口 pragma 和全局端口声明。 |
@@ -69,11 +69,11 @@
 | `src/s0clang18/s006type.hpp` / `src/s0clang18/s006type.cpp` | 将 Clang 类型转换为前端类型。 |
 | `src/s0clang18/s007consteval.hpp` / `src/s0clang18/s007consteval.cpp` | 求值常量、整数和布尔表达式。 |
 | `src/s0clang18/s008record.hpp` / `src/s0clang18/s008record.cpp` | 收集结构体字段和构造函数信息。 |
-| `src/s0clang18/s009reachability.hpp` / `src/s0clang18/s009reachability.cpp` | 构建从顶层函数可达的调用图。 |
+| `src/s0clang18/s009reachability.hpp` / `src/s0clang18/s009reachability.cpp` | 构建从顶层函数可达的调用图，为 Clang 已解析的重载分配唯一名称。 |
 | `src/s0clang18/s010templates.hpp` / `src/s0clang18/s010templates.cpp` | 解析函数模板特化及其参数绑定。 |
-| `src/s0clang18/s011lambdas.hpp` / `src/s0clang18/s011lambdas.cpp` | 识别 lambda 捕获及其来源。 |
-| `src/s0clang18/s012expr.hpp` / `src/s0clang18/s012expr.cpp` | 构建表达式和左值节点。 |
-| `src/s0clang18/s013stmt.hpp` / `src/s0clang18/s013stmt.cpp` | 构建语句、复合语句和函数体。 |
+| `src/s0clang18/s011lambdas.hpp` / `src/s0clang18/s011lambdas.cpp` | 识别 lambda 捕获及其声明，区分同名局部变量，记录按值捕获的副本并转发嵌套调用需要的捕获参数。 |
+| `src/s0clang18/s012expr.hpp` / `src/s0clang18/s012expr.cpp` | 构建表达式和左值节点，解析构造调用和 lambda 捕获实参。 |
+| `src/s0clang18/s013stmt.hpp` / `src/s0clang18/s013stmt.cpp` | 构建语句、复合语句和函数体。在声明处生成捕获副本，保留复合赋值的单一左值。 |
 | `src/s0clang18/s014init.hpp` / `src/s0clang18/s014init.cpp` | 区分初始化形式并构建聚合初始化。 |
 | `src/s0clang18/s015calls.hpp` / `src/s0clang18/s015calls.cpp` | 绑定普通调用、成员调用和内置 API。 |
 | `src/s0clang18/s016portlift.hpp` / `src/s0clang18/s016portlift.cpp` | 分析全局端口依赖并提升为隐式参数。 |
@@ -140,7 +140,7 @@
 - 从此阶段开始 symbol id 要求为 function 内唯一。
 
 ### `src/s3statementize/S3Statementize.cpp`
-- 提升复杂表达式中的 call、副作用、构造和求值顺序敏感表达式。
+- 提升复杂表达式中的 call、副作用、构造和求值顺序敏感表达式。赋值先计算右侧，再计算一次左侧地址。
 - 生成显式临时变量和顺序 statement，附加 operand-level signed view。
 
 ## S4 CFG
@@ -162,7 +162,7 @@
 - 声明 loop unroll result/options/debug print。
 
 ### `src/s5unroll/S5Unroll.cpp`
-- 静态分析并完全展开当前硬件子集支持的循环。
+- 静态分析并完全展开当前硬件子集支持的循环。按计数器存储位宽更新，按整数提升后的位宽和符号比较边界。
 - 支持 pre-test/post-test loop、nested loop、dynamic continue，以及 dynamic break 的 enable-flag masking。
 - clone loop body 时为声明变量重新分配 function 内唯一 symbol id。
 
@@ -173,7 +173,7 @@
 
 ### `src/s6inline/S6Inline.cpp`
 - 在 CFG 层 clone callee CFG、绑定参数、重命名局部、连接 return blocks 到 caller continuation。
-- 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。
+- 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。绑定数组元素引用时保存调用点的下标，只重映射被调用函数内部的下标。
 - 参数重新绑定时为赋值、构造和扩宽 cast 保留源操作数的有符号视图。等宽和窄化 cast 继续按位复制或截断。
 - `ConstRef` 的 lvalue 实参直接绑定为 caller lvalue alias；全局输入端口提升出的只读聚合参数不会在每个 helper 调用点复制并于 S7 重复展平。rvalue const-ref 仍创建独立存储。
 
@@ -220,7 +220,7 @@
 - 定义 predicate-lowered value graph、definitions、final values 和 debug output。
 
 ### `src/s10predicate/S10Predicate.cpp`
-- 将 SSA control/data merge lowering 为 predicate/value dependencies。
+- 将 SSA control/data merge lowering 为 predicate/value dependencies。用所在块的执行条件保护 switch 比较和默认分支。
 - 内部包含只读 verify/simplify 子阶段，检查 S10 输出结构一致性。
 - 只读校验中的布尔表达式通过稳定节点 ID 规范化 `And/Or`、hash-consing 复用节点；结构等价比较缓存节点对，蕴含缓存先于结构比较和 BDD 查询，以避免深层共享 guard DAG 的指数重复遍历。
 
@@ -280,7 +280,7 @@
 - 下沉从候选 Ite 沿消费者遍历至首个 Ite 数据臂，逐使用位置收集启用条件，要求全部条件蕴含候选 guard 的同一极性。直接输出、条件端口、Case/Call 边界保守放弃；候选及消费者边遍历预算在分析期间生效，超限不授权改写。按驱动图逆拓扑顺序处理 Ite，成功后立即提交 Assign、更新 use 边并清空证明缓存，使上游候选能穿过已消除的下游选择；不再调用全路径 demand-context/support 分析。
 
 ### `src/backend/beopt_width.hpp`
-- 后续操作按有符号数使用的信号须保留原符号位，防止裁掉高位零后改变数值。
+- 按有符号数使用的信号和折叠后的正整数字面量保留符号位，避免缩窄后再扩展时把正数解释为负数。
 - width 相关优化和裁剪；支持 operand signed view 影响的扩展语义；Case 的结果宽度取所有分支值与默认值的合并需求，条件保持一位，结果需求反向传播到每个值分支。
 
 ### `src/backend/pipeline.hpp` / `src/backend/pipeline.cpp`
@@ -306,7 +306,7 @@
 
 ### `src/backend/rtlgen.cpp`
 - 将 BEIR program emit 为 synthesizable SystemVerilog。流水线重载按寄存器表发射非阻塞 `always_ff`，可选同步复位／保持分支直接使用字面量；常量表识别不跨寄存器边界。
-- 乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
+- 加减法显式对齐结果位宽。乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
 - 支持 scalar/array ports、BEIR lookup、assign/operation lowering。符号扩展通过静态位选提取符号位，兼容未折叠的字面量。
 - 原生 BEIR Case 输出为带完整 default 的 `always_comb unique case (1'b1)`，向 RTL 工具声明分支条件互斥；省略位宽适配后的赋值表达式与 default 完全相同的分支。
 

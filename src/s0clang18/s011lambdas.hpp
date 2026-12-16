@@ -21,6 +21,8 @@ struct LambdaCapture {
     LambdaCaptureKind kind = LambdaCaptureKind::ByCopy;
     std::string source_name;
     std::string lowered_param_name;
+    // Named closures store by-copy captures once at their declaration.
+    std::string snapshot_name;
     pred::v2::TypeInfo type;
     const clang::Decl* captured_decl = nullptr;
     DebugLoc loc;
@@ -36,6 +38,12 @@ struct LambdaInfo {
 
 struct LambdaCaptureTable {
     std::vector<LambdaInfo> lambdas;
+    std::unordered_map<const clang::Decl*, std::string> local_names;
+
+    std::string localName(const clang::Decl* decl, std::string fallback) const {
+        auto it = local_names.find(decl);
+        return it == local_names.end() ? fallback : it->second;
+    }
     std::unordered_map<SemanticEntityId, std::size_t> lambda_by_function;
 };
 

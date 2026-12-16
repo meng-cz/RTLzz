@@ -479,10 +479,11 @@ S10Operand makeEq(Context& ctx,
                   S10Operand lhs,
                   S10Operand rhs,
                   DebugLoc loc,
-                  BlockId block) {
+                  BlockId block,
+                  S10Operand guard) {
     ++ctx.summary.generated_guards;
     return emitOp(ctx, S10OpKind::Eq, S10Type{s8opnorm::S8TypeKind::Bool, 1},
-                  {std::move(lhs), std::move(rhs)}, trueGuard(loc), loc, block,
+                  {std::move(lhs), std::move(rhs)}, std::move(guard), loc, block,
                   "guard_eq", "switch_guard");
 }
 
@@ -575,16 +576,13 @@ GuardInfo computeGuards(Context& ctx, const CFGInfo& cfg) {
                         fail("S10 switch has duplicate case literal", case_value.debug_loc);
                     }
                 }
-                S10Operand eq = makeEq(ctx, switch_value, case_value,
-                                       block.terminator.switch_value.debug_loc, block_id);
-                any_case = any_case
-                    ? makeOr(ctx, any_case.value(), eq, block.terminator.switch_value.debug_loc,
-                             block_id)
-                    : eq;
-                propagate(target.target,
-                          makeAnd(ctx, block_guard, eq,
-                                  block.terminator.switch_value.debug_loc, block_id),
-                          block.terminator.switch_value.debug_loc);
+                // The selector may only be defined inside a branch. Feed the
+                // default-case reduction with fully guarded edge predicates.
+                const auto& loc = block.terminator.switch_value.debug_loc;
+                auto eq = makeEq(ctx, switch_value, case_value, loc, block_id, block_guard);
+                auto hit = makeAnd(ctx, block_guard, eq, loc, block_id);
+                any_case = any_case ? makeOr(ctx, *any_case, hit, loc, block_id) : hit;
+                propagate(target.target, std::move(hit), loc);
             }
             S10Operand default_local = any_case
                 ? makeNot(ctx, any_case.value(), block.terminator.switch_value.debug_loc,

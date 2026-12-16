@@ -49,12 +49,12 @@ bash regression.sh          # lite (default)
 bash regression.sh full
 ```
 
-Both levels build the required tools and check native and CIRCT output against
-C++ with Verilator. Lite exercises representative combinational and pipelined
-designs. Full adds all stage tests, optimized and unoptimized combinational
-RTL, and long pipeline simulations with reset and valid signals. It also
-exhausts small input domains for [operator and language tests](scripts/README.md#operator-and-language-tests)
-and checks which compiler stage rejects each invalid program.
+Both levels generate native and CIRCT RTL for every complete fixture.
+Lite checks port metadata, lints RTL and runs short C++ versus Verilator
+comparisons on selected designs. Full simulates every configuration, runs
+all stage tests, exhausts small input domains for
+[operator and language tests](scripts/README.md#operator-and-language-tests)
+and checks long pipeline sequences with reset and valid signals.
 
 Use `--no-circt` for a local native-only check. Run the full suite with both
 backends before committing a version. See the [regression guide](scripts/README.md)

@@ -1006,6 +1006,15 @@ private:
                     return width + "'((" + multiplyOperand(ops[0]) + " * " +
                            multiplyOperand(ops[1]) + "))";
                 }
+                // Width optimization can narrow both inputs independently of
+                // the result. Make the add/subtract width explicit in SV.
+                if (op.op == beir::OpCode::Add || op.op == beir::OpCode::Sub) {
+                    auto sized = [&](const beir::Operand& value) {
+                        return resizeExpr(operand(value), widthOf(value.type), widthOf(op.type),
+                                          value.signed_view || value.constant.signed_view);
+                    };
+                    return "(" + sized(ops[0]) + " " + svBinaryOp(op.op) + " " + sized(ops[1]) + ")";
+                }
                 // BEIR width normalization can leave a bitwise operand wider
                 // than the operation result (for example after lowering a
                 // narrow slice of a wide packed value). Size both operands

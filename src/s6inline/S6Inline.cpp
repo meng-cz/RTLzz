@@ -226,8 +226,16 @@ Operand cloneOperand(const Operand& in) {
     return out;
 }
 
-LValue applyLValueBinding(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
+Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
+                            const SymbolMap& map, bool preserve_signed_view = false);
+
+LValue remapLValue(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
     LValue out = cloneLValue(input);
+    // Only the suffix belongs to the callee. Indices in the aliased
+    // prefix already refer to caller symbols, whose numeric IDs may overlap.
+    for (auto& access : out.accesses) {
+        if (access.index) *access.index = applyOperandBinding(fn, *access.index, map);
+    }
     auto found = map.find(input.root_symbol);
     if (found != map.end()) {
         const auto& binding = found->second;
@@ -242,29 +250,7 @@ LValue applyLValueBinding(const FunctionCFG& fn, const LValue& input, const Symb
             out = std::move(alias);
         }
     }
-    for (auto& access : out.accesses) {
-        if (access.index) {
-            *access.index = cloneOperand(*access.index);
-            Operand remapped = *access.index;
-            if (remapped.kind == OperandKind::Var ||
-                remapped.kind == OperandKind::LValueRead) {
-                // Re-enter through applyOperandBinding below without a forward
-                // declaration cycle in the public helper shape.
-            }
-        }
-    }
     return out;
-}
-
-Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
-                            const SymbolMap& map, bool preserve_signed_view = false);
-
-void remapLValueAccessOperands(const FunctionCFG& fn, LValue& value, const SymbolMap& map) {
-    for (auto& access : value.accesses) {
-        if (access.index) {
-            *access.index = applyOperandBinding(fn, *access.index, map);
-        }
-    }
 }
 
 Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
@@ -279,25 +265,17 @@ Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
             return result;
         }
         LValue alias = cloneLValue(binding.alias);
-        remapLValueAccessOperands(fn, alias, map);
         Operand result = lvalueOperand(std::move(alias));
         result.signed_view = preserve_signed_view && input.signed_view;
         return result;
     }
     if (input.kind == OperandKind::LValueRead) {
-        LValue lv = applyLValueBinding(fn, input.lvalue, map);
-        remapLValueAccessOperands(fn, lv, map);
+        LValue lv = remapLValue(fn, input.lvalue, map);
         Operand result = lvalueOperand(std::move(lv));
         result.signed_view = preserve_signed_view && input.signed_view;
         return result;
     }
     return input;
-}
-
-LValue remapLValue(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
-    LValue out = applyLValueBinding(fn, input, map);
-    remapLValueAccessOperands(fn, out, map);
-    return out;
 }
 
 S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMap& map);
@@ -803,6 +781,22 @@ private:
                 param.direction == ParamDirection::Output ||
                 const_ref_alias) {
                 LValue alias = operandAsAliasLValue(call_stmt.args[i], param);
+                // Binding a reference fixes the selected element even if the
+                // callee later mutates the index through a different reference.
+                for (auto& access : alias.accesses) {
+                    if (!access.index || access.index->kind == OperandKind::Literal) continue;
+                    SymbolInfo index;
+                    index.id = static_cast<SymbolId>(caller.symbols.size());
+                    index.name = uniqueSymbolName(caller, site_prefix + "_ref_index_");
+                    index.type = access.index->type;
+                    index.debug_loc = call_stmt.debug_loc;
+                    index.is_temp = true;
+                    caller.symbols.push_back(index);
+                    binding.stmts.push_back(CFGStmt{CFGStmtKind::Decl, makeDecl(index)});
+                    binding.stmts.push_back(CFGStmt{CFGStmtKind::Assign,
+                        makeAssign(symbolLValue(index), cloneOperand(*access.index), index.debug_loc)});
+                    access.index = std::make_shared<Operand>(varOperand(index));
+                }
                 symbol_map[*param_symbol] = SymbolBinding{
                     SymbolBinding::Kind::AliasLValue, -1, std::move(alias)};
                 continue;

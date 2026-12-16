@@ -22,9 +22,18 @@ EXHAUSTIVE = {
     COVERAGE / "int_operators.logic.cpp": 16 * 16 * 8,
     COVERAGE / "control_paths.logic.cpp": 256 * 2,
     COVERAGE / "template_paths.logic.cpp": 256 * 4 * 2,
+    COVERAGE / "loop_edges.logic.cpp": 256 * 2,
+    COVERAGE / "expression_edges.logic.cpp": 256,
+    COVERAGE / "capture_edges.logic.cpp": 256,
+    COVERAGE / "aggregate_edges.logic.cpp": 256,
 }
-SMOKE = [FIXTURES / (name + ".logic.cpp") for name in ("collection_ports", "int_misc")]
-DEEP = PIPELINE / "arithmetic_mux_lookup.logic.cpp"
+# All other lite configurations go through metadata validation and lint.
+SMOKE = {
+    FIXTURES / "collection_ports.logic.cpp": {""},
+    FIXTURES / "int_misc.logic.cpp": {""},
+    COVERAGE / "expression_edges.logic.cpp": {"", "-no-opt"},
+    PIPELINE / "arithmetic_mux_lookup.logic.cpp": {"-n2"},
+}
 BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
            "pipeline-valid-test": "valid_tb"}
 
@@ -32,24 +41,23 @@ BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
 def configurations(source, full):
     count = EXHAUSTIVE.get(source, 512) if full else 32
     if PIPELINE in source.parents:
-        for depth in (range(9) if full else [2]):
+        for depth in (range(9) if full else [0, 2, 3, 8]):
             options = ["--latency", str(depth)]
             if depth == 3:
                 options.extend(["--clock-name", "sample_clk"])
-            yield f"-n{depth}", 30000 if depth == 8 else count, options
+            yield f"-n{depth}", 30000 if full and depth == 8 else count, options
     else:
         yield "", count, []
-        if full:
-            yield "-no-opt", count, ["--beopt", "none"]
+        yield "-no-opt", count, ["--beopt", "none"]
 
 
 def cases(full, circt):
     """Yield a unique log name and the commands for each independent test."""
     backends = ["native", "circt"] if circt else ["native"]
     python = sys.executable
+    yield "language-paths", [[python, "scripts/check_language_paths.py"]]
+    yield "harness", [[python, "-m", "unittest", "discover", "-s", "scripts", "-p", "*_test.py"]]
     if full:
-        yield "language-paths", [[python, "scripts/check_language_paths.py"]]
-        yield "harness", [[python, "-m", "unittest", "discover", "-s", "scripts", "-p", "*_test.py"]]
         # Match the standalone CMake targets. Never pick up stale binaries.
         for directory in (TESTS, TESTS / "clang18"):
             sources = sorted(directory.glob("*.cpp"))
@@ -57,25 +65,24 @@ def cases(full, circt):
                 raise RuntimeError(f"No stage tests in {directory}")
             for source in sources:
                 name = source.stem.replace("_", "-")
-                exe = f"build/testv2/{name}"
-                flags = ["--no-circt"] if not circt and name in ("beir-case-test", "pipeline-test") else []
-                if name not in BENCHES:
-                    yield name, [[exe, *flags]]
+                if name in BENCHES:
                     continue
-                for backend in backends:
-                    top = BENCHES[name]
-                    opts = ["--circt"] if backend == "circt" else flags
-                    yield f"{name}-{backend}", [
-                        [exe, *opts, "{work}/bench.sv"],
-                        ["verilator", "--binary", "--timing", "--top-module", top,
-                         "--Mdir", "{work}/obj_dir", "{work}/bench.sv"],
-                        ["{work}/obj_dir/V" + top],
-                    ]
-    else:
-        # Exercise reset and valid configuration without building the SV benches.
+                flags = ["--no-circt"] if not circt and name == "beir-case-test" else []
+                yield name, [[f"build/testv2/{name}", *flags]]
+    for name, top in BENCHES.items():
         for backend in backends:
             flags = ["--circt"] if backend == "circt" else []
-            yield f"pipeline-valid-test-{backend}", [["build/testv2/pipeline-valid-test", *flags]]
+            if not circt and name == "pipeline-test":
+                flags.append("--no-circt")
+            bench = "{work}/bench.sv"
+            commands = [
+                [f"build/testv2/{name}", *flags, bench],
+                ["verilator", "--binary" if full else "--lint-only", "--timing",
+                 "--top-module", top, "--Mdir", "{work}/obj_dir", bench],
+            ]
+            if full:
+                commands.append(["{work}/obj_dir/V" + top])
+            yield f"{name}-{backend}", commands
     yield "unrolled-pick", [[python, "scripts/check_unrolled_pick.py", "--structure-only"]]
 
     # Compile the remaining syntax groups without paying for more Verilator builds in lite.
@@ -85,16 +92,22 @@ def cases(full, circt):
                                "--vullib", "third_party/vulsim/vullib", "--format", "beir",
                                "--beopt", "none", "-o", "{work}/program.beir"]]
 
-    sources = sorted(FIXTURES.rglob("*.logic.cpp")) if full else [*SMOKE, DEEP]
+    # Schedule the slow simulator builds first so that lint runs can overlap.
+    sources = sorted(FIXTURES.rglob("*.logic.cpp"))
+    if not full:
+        sources.sort(key=lambda src: src not in SMOKE)
     for source in sources:
-        stimulus = "--exhaustive" if source in EXHAUSTIVE else "--edge-cases"
+        stimulus = "--exhaustive" if full and source in EXHAUSTIVE else "--edge-cases"
         label = str(source.relative_to(FIXTURES)).removesuffix(".logic.cpp").replace("/", "-")
         for suffix, count, options in configurations(source, full):
+            simulate = full or suffix in SMOKE.get(source, ())
+            mode = ["--cases", str(count), stimulus] if simulate else ["--lint-only"]
+            prefix = "" if simulate else "lint-"
             for backend in backends:
                 flags = ["--circt"] if backend == "circt" else []
-                yield f"{label}{suffix}-{backend}", [
+                yield f"{prefix}{label}{suffix}-{backend}", [
                     [python, "scripts/differential_rtl.py", str(source), "--top", "hls_main",
-                     "--cases", str(count), stimulus, *options, *flags]
+                     *mode, *options, *flags]
                 ]
 
 
@@ -123,7 +136,7 @@ def main():
     args = parser.parse_args([arg[2:] if arg in ("--lite", "--full") else arg for arg in sys.argv[1:]])
     full = args.level == "full"
     circt = not args.no_circt
-    jobs = os.environ.get("RTLZZ_JOBS", str(min(6, os.cpu_count() or 1)))
+    jobs = os.environ.get("RTLZZ_JOBS", str(min(6 if full else 8, os.cpu_count() or 1)))
     if not jobs.isdecimal() or int(jobs) < 1:
         parser.error("RTLZZ_JOBS must be positive")
     jobs = int(jobs)
@@ -131,10 +144,8 @@ def main():
         if not shutil.which(tool):
             hint = " (use --no-circt for a native-only run)" if tool == "circt-opt" else ""
             sys.exit(f"{tool} not found in PATH{hint}")
-    required = [*SMOKE, DEEP]
-    if full:
-        required.extend([*EXHAUSTIVE, COVERAGE / "builtin_operators.logic.cpp",
-                         COVERAGE / "word_boundaries.logic.cpp"])
+    required = [*SMOKE, *EXHAUSTIVE, COVERAGE / "builtin_operators.logic.cpp",
+                COVERAGE / "word_boundaries.logic.cpp"]
     for source in required:
         if not source.is_file():
             sys.exit(f"Missing regression fixture: {source}")
@@ -148,7 +159,7 @@ def main():
           f"{jobs} jobs, logs in {logs}", flush=True)
     build = ["cmake", "--build", "build", "--parallel", str(jobs)]
     if not full:
-        build += ["--target", "predicate-expand", "pipeline-valid-test"]
+        build += ["--target", "predicate-expand", *BENCHES]
     if subprocess.call(["cmake", "-S", ".", "-B", "build"]) or subprocess.call(build):
         return 1
     failures = []

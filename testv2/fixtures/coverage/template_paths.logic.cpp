@@ -37,21 +37,25 @@ void update(Entry& dst, const Entry& src, bool toggle) {
     dst.live = !toggle;
 }
 
-Int<8> read_entry(Entry e) {
+Int<8> read_entry(const Entry& e) {
     return e.live ? e.value : Int<8>(0);
 }
 
-Int<8> read_raw(Int<8> raw) { return raw ^ Int<8>(0xa5); }
+Int<8> read_entry(Int<8> raw) { return raw ^ Int<8>(0xa5); }
 
 void hls_main() {
     Table table = {build_entry<0>(data), build_entry<1, true>(data),
                    build_entry<2>(data), build_entry<3, true>(data)};
     const Table snapshot = table;
     unsigned idx = lane.to<unsigned>();
-    update(table[0], snapshot[1], invert);
-    update(table[1], snapshot[0], !invert);
-    update(table[2], snapshot[1], invert);
-    update(table[3], snapshot[2], !invert);
+    auto apply = [&]<unsigned N>(bool flip) {
+        if constexpr (N == 0) update(table[0], snapshot[1], flip);
+        else update(table[N], snapshot[N - 1], flip);
+    };
+    apply.template operator()<0>(invert);
+    apply.template operator()<1>(!invert);
+    apply.template operator()<2>(invert);
+    apply.template operator()<3>(!invert);
     auto route = [&]<unsigned N>() -> void {
         if constexpr (N == 0) encoded[N] = table[N].value;
         else encoded[N] = read_entry(table[N]);
@@ -63,7 +67,7 @@ void hls_main() {
 
     observed[0] = read_entry(snapshot[idx]);
     observed[1] = read_entry(table[idx]);
-    observed[2] = read_raw(table[idx].value);
+    observed[2] = read_entry(table[idx].value);
     auto mix = [&](Int<8> x) {
         auto low = [&](Int<8> y) { return Int<4>(y.at<3, 0>()); };
         return Cat(low(x), low(data));

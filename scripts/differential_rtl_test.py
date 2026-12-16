@@ -110,6 +110,17 @@ class PipelineHarnessTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rtl_port_names("top", program, "module top(input only_one); endmodule")
 
+    def test_port_shape_drift_is_rejected_before_simulation(self):
+        program = {"ports": [port("a", 8, direction="Input"),
+                             port("b", 8, direction="Input"), port("out", 8, (2, 3))]}
+        rtl = "module top(input [7:0] a, b, output logic [7:0] out [0:1][0:2]); endmodule"
+        rtl_port_names("top", program, rtl)
+        for broken in (rtl.replace("[7:0]", "[6:0]", 1),
+                       rtl.replace("[0:1][0:2]", "[0:2][0:1]"),
+                       rtl.replace("[0:1][0:2]", "[0:5]")):
+            with self.subTest(rtl=broken), self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+                rtl_port_names("top", program, broken)
+
     def test_stream_markers_do_not_split_output_names(self):
         self.assertEqual(parse_stream_results("case=0\nshowcase=7\ncase=1\nshowcase=11\n", 2),
                          [{"showcase": 7}, {"showcase": 11}])
