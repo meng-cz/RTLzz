@@ -107,7 +107,7 @@
 - 声明 VUL/fixint 类型和 API 识别辅助枚举与函数。
 
 ### `src/s0ast/S0VulTypeRecognizer.cpp`
-- 识别 `Int<N>`、bool、标准整数、array、struct 等 V2 支持类型。
+- 识别 `Int<N>`、bool、标准整数、array、struct 等 V2 支持类型，按 Clang 规范类型区分整数别名与记录类型。
 
 ### `src/s0ast/S0VulOpRecognizer.cpp`
 - 识别 fixint 相关 API/operator surface form，供 S0 AST builder 构造 V2 AST。
@@ -174,7 +174,7 @@
 ### `src/s6inline/S6Inline.cpp`
 - 在 CFG 层 clone callee CFG、绑定参数、重命名局部、连接 return blocks 到 caller continuation。
 - 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。
-- 参数重新绑定时保留扩宽 cast 的源 signed view，确保 builtin 有符号字段到更宽整数的符号扩展；等宽／窄化 cast 继续按位复制／截断。
+- 参数重新绑定时为赋值、构造和扩宽 cast 保留源操作数的有符号视图。等宽和窄化 cast 继续按位复制或截断。
 - `ConstRef` 的 lvalue 实参直接绑定为 caller lvalue alias；全局输入端口提升出的只读聚合参数不会在每个 helper 调用点复制并于 S7 重复展平。rvalue const-ref 仍创建独立存储。
 
 ## S7 Flatten
@@ -197,6 +197,7 @@
 
 ### `src/s8opnorm/S8Norm.cpp`
 - 规范化 Int/builtin 整数语义、宽度扩展/截断、cast、slice、bit、concat、repeat、reduce、比较和算术。
+- 混合有符号和无符号的大小比较先分别做符号扩展和零扩展，再以统一位宽做有符号比较。
 - 将字面常量解析为 `vector<uint64_t> + valid_width`。
 - 对常量除数 div/mod 做 lowering；二次幂转截取/移位，其他常量使用乘法/移位序列。
 
@@ -279,6 +280,7 @@
 - 下沉从候选 Ite 沿消费者遍历至首个 Ite 数据臂，逐使用位置收集启用条件，要求全部条件蕴含候选 guard 的同一极性。直接输出、条件端口、Case/Call 边界保守放弃；候选及消费者边遍历预算在分析期间生效，超限不授权改写。按驱动图逆拓扑顺序处理 Ite，成功后立即提交 Assign、更新 use 边并清空证明缓存，使上游候选能穿过已消除的下游选择；不再调用全路径 demand-context/support 分析。
 
 ### `src/backend/beopt_width.hpp`
+- 后续操作按有符号数使用的信号须保留原符号位，防止裁掉高位零后改变数值。
 - width 相关优化和裁剪；支持 operand signed view 影响的扩展语义；Case 的结果宽度取所有分支值与默认值的合并需求，条件保持一位，结果需求反向传播到每个值分支。
 
 ### `src/backend/pipeline.hpp` / `src/backend/pipeline.cpp`
@@ -305,7 +307,7 @@
 ### `src/backend/rtlgen.cpp`
 - 将 BEIR program emit 为 synthesizable SystemVerilog。流水线重载按寄存器表发射非阻塞 `always_ff`，可选同步复位／保持分支直接使用字面量；常量表识别不跨寄存器边界。
 - 乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
-- 支持 scalar/array ports、BEIR lookup、assign/operation lowering。
+- 支持 scalar/array ports、BEIR lookup、assign/operation lowering。符号扩展通过静态位选提取符号位，兼容未折叠的字面量。
 - 原生 BEIR Case 输出为带完整 default 的 `always_comb unique case (1'b1)`，向 RTL 工具声明分支条件互斥；省略位宽适配后的赋值表达式与 default 完全相同的分支。
 
 ### `src/backend/circt_bridge.hpp` / `src/backend/circt_bridge.cpp`

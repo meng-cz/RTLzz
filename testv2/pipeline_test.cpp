@@ -138,7 +138,7 @@ static rtlzz::CompileOptions sourceOptions() {
     return o;
 }
 
-static void testApiAndErrors() {
+static void testApiAndErrors(bool compare_backends) {
     auto o = sourceOptions();
     auto combo = rtlzz::compileToRtl(o); if (!combo.ok()) std::cerr << combo.error << "\n"; CHECK(combo.ok());
     o.register_stages = 0;
@@ -165,16 +165,19 @@ static void testApiAndErrors() {
     auto body = rtlzz::compileToRtl(o); CHECK(body.ok());
     CHECK(joinCodeLines(body.output_codelines).find("assign clk = external_clk") != std::string::npos);
     o.rtl_port_bindings.pop_back(); CHECK(!rtlzz::compileToRtl(o).ok());
-    o.rtl_module_body = false; o.use_circt = true;
-    auto circt = rtlzz::compileToRtl(o); CHECK(circt.ok());
-    CHECK(circt.pipeline_report->register_bits == piped.pipeline_report->register_bits);
-    CHECK(circt.pipeline_report->stage_delays == piped.pipeline_report->stage_delays);
-    CHECK(circt.pipeline_report->baseline_delay == piped.pipeline_report->baseline_delay);
-    CHECK(circt.pipeline_report->allowed_delay == piped.pipeline_report->allowed_delay);
-    CHECK(circt.pipeline_report->final_delay == piped.pipeline_report->final_delay);
-    CHECK(circt.pipeline_report->baseline_register_bits == piped.pipeline_report->baseline_register_bits);
-    CHECK(circt.pipeline_report->register_count == piped.pipeline_report->register_count);
-    CHECK(circt.pipeline_report->output_reset_values == piped.pipeline_report->output_reset_values);
+    o.rtl_module_body = false;
+    if (compare_backends) {
+        o.use_circt = true;
+        auto circt = rtlzz::compileToRtl(o); CHECK(circt.ok());
+        CHECK(circt.pipeline_report->register_bits == piped.pipeline_report->register_bits);
+        CHECK(circt.pipeline_report->stage_delays == piped.pipeline_report->stage_delays);
+        CHECK(circt.pipeline_report->baseline_delay == piped.pipeline_report->baseline_delay);
+        CHECK(circt.pipeline_report->allowed_delay == piped.pipeline_report->allowed_delay);
+        CHECK(circt.pipeline_report->final_delay == piped.pipeline_report->final_delay);
+        CHECK(circt.pipeline_report->baseline_register_bits == piped.pipeline_report->baseline_register_bits);
+        CHECK(circt.pipeline_report->register_count == piped.pipeline_report->register_count);
+        CHECK(circt.pipeline_report->output_reset_values == piped.pipeline_report->output_reset_values);
+    }
     o.use_circt = test_circt;
     for (const auto& name : {"a", "always_ff", "table", "unique", "bad-clock", ""}) {
         o.clock_name = name; CHECK(!rtlzz::compileToRtl(o).ok());
@@ -226,13 +229,15 @@ endmodule
 }
 
 int main(int argc, char** argv) {
+    bool compare_backends = true;
     std::string artifact;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--circt") test_circt = true;
+        else if (std::string(argv[i]) == "--no-circt") compare_backends = false;
         else artifact = argv[i];
     }
 
-    testTradeoff(); testAlignment(); testApiAndErrors();
+    testTradeoff(); testAlignment(); testApiAndErrors(compare_backends);
     if (!artifact.empty()) emitBodyTestbench(artifact);
     std::cout << "pipeline tests passed\n";
 }

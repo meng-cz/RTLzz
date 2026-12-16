@@ -325,7 +325,9 @@ S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMa
         }
     }
     out->target = remapLValue(fn, stmt->target, map);
-    out->value = applyOperandBinding(fn, stmt->value, map);
+    // A widening assignment or constructor also consumes the source view.
+    // Losing it here turns Int<16>(byte.sint()) into a zero extension.
+    out->value = applyOperandBinding(fn, stmt->value, map, stmt->kind == S3StmtKind::Assign);
     for (std::size_t index = 0; index < out->op.operands.size(); ++index) {
         // S3 records signedness at each use, including explicit signed casts.
         // Rebinding a parameter must preserve it for the operations that accept
@@ -348,7 +350,8 @@ S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMa
         out->op.operands[index] = std::move(operand);
     }
     if (stmt->call_result) out->call_result = remapLValue(fn, stmt->call_result.value(), map);
-    for (auto& arg : out->args) arg = applyOperandBinding(fn, arg, map);
+    for (auto& arg : out->args)
+        arg = applyOperandBinding(fn, arg, map, stmt->kind == S3StmtKind::Construct);
     out->condition = applyOperandBinding(fn, stmt->condition, map);
     out->condition_prelude = remapStmtList(fn, stmt->condition_prelude, map);
     out->then_body = remapStmtList(fn, stmt->then_body, map);

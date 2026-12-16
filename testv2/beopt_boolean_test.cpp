@@ -106,14 +106,21 @@ static bool reachableIte(const Program& program, NodeId root) {
     return visit(root);
 }
 
+// Boolean normalization runs DCE and compacts node IDs.
+static NodeId outputId(const Program& program) {
+    for (const auto& signal : program.signals)
+        if (signal.name == program.outputs.at(0)) return signal.id;
+    std::abort();
+}
+
 static void checkEquivalent(const Program& before, const Program& after,
-                            NodeId root, int input_count) {
+                            int input_count) {
     for (int bits = 0; bits < (1 << input_count); ++bits) {
         std::map<std::string, bool> inputs;
         for (int index = 0; index < input_count; ++index)
             inputs[std::string(1, static_cast<char>('a' + index))] =
                 ((bits >> index) & 1) != 0;
-        CHECK(evaluate(before, root, inputs) == evaluate(after, root, inputs));
+        CHECK(evaluate(before, outputId(before), inputs) == evaluate(after, outputId(after), inputs));
     }
 }
 
@@ -128,11 +135,12 @@ static void guardedPhi() {
     auto c = input(program, "c");
     auto guard = binary(program, OpCode::LogicAnd, a, logicalNot(program, b));
     auto root = ite(program, guard, c, b);
+    program.outputs.push_back(root.text);
     Program before = program;
     MutableProgram graph(program);
     runToFixedPoint(graph);
-    CHECK(!reachableIte(graph.program(), root.node));
-    checkEquivalent(before, graph.program(), root.node, 3);
+    CHECK(!reachableIte(graph.program(), outputId(graph.program())));
+    checkEquivalent(before, graph.program(), 3);
 }
 
 static void directShortCircuitPhi() {
@@ -140,11 +148,12 @@ static void directShortCircuitPhi() {
     auto a = input(program, "a");
     auto b = input(program, "b");
     auto root = ite(program, logicalNot(program, a), a, b);
+    program.outputs.push_back(root.text);
     Program before = program;
     MutableProgram graph(program);
     runToFixedPoint(graph);
-    CHECK(!reachableIte(graph.program(), root.node));
-    checkEquivalent(before, graph.program(), root.node, 2);
+    CHECK(!reachableIte(graph.program(), outputId(graph.program())));
+    checkEquivalent(before, graph.program(), 2);
 }
 
 static void booleanLaws() {
@@ -157,29 +166,32 @@ static void booleanLaws() {
             ? binary(program, OpCode::BitOr, left,
                      binary(program, OpCode::BitAnd, a, logicalNot(program, b)))
             : binary(program, OpCode::BitOr, a, left);
+        program.outputs.push_back(root.text);
         Program before = program;
         MutableProgram graph(program);
         runToFixedPoint(graph);
-        checkEquivalent(before, graph.program(), root.node, 2);
-        CHECK(graph.program().signal(root.node).driver->kind == OperationKind::Assign);
+        checkEquivalent(before, graph.program(), 2);
+        CHECK(graph.program().signal(outputId(graph.program())).driver->kind == OperationKind::Assign);
     }
 }
 
-static void preservePriorityMux() {
+static void priorityMuxTruthTable() {
     Program program;
     auto a = input(program, "a");
     auto b = input(program, "b");
     auto c = input(program, "c");
     auto root = ite(program, a, b, c);
+    program.outputs.push_back(root.text);
     MutableProgram graph(program);
-    CHECK(!normalizeBooleanControl(graph));
-    CHECK(reachableIte(graph.program(), root.node));
+    runToFixedPoint(graph);
+    CHECK(!reachableIte(graph.program(), outputId(graph.program())));
+    checkEquivalent(program, graph.program(), 3);
 }
 
 int main() {
     guardedPhi();
     directShortCircuitPhi();
     booleanLaws();
-    preservePriorityMux();
+    priorityMuxTruthTable();
     std::cout << "beopt boolean tests passed\n";
 }

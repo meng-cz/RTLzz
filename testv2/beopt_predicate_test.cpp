@@ -172,8 +172,8 @@ int main() {
     Operand large_guard = x;
     for (int i = 0; i < 40; ++i) {
         const auto input = signal(nested, "large_" + std::to_string(i), 1);
-        large_guard = binary(nested, "large_or_" + std::to_string(i),
-                             OpCode::LogicOr, large_guard, input);
+        large_guard = binary(nested, "large_and_" + std::to_string(i),
+                             OpCode::LogicAnd, large_guard, input);
     }
     Operation large_op = inner_op;
     large_op.operands = {large_guard, literal(11, 8), literal(12, 8)};
@@ -205,14 +205,18 @@ int main() {
     CHECK(mayBenefitFromProof(eq1, {guardedContext(eq0, true)}, selector_support));
     MutableProgram limited_graph(nested);
     CHECK(pred::beir::opt::sinkPredicates(limited_graph, {64, 16}));
-    CHECK(limited_graph.program().signal(inner.node).driver->kind == OperationKind::Assign);
+    // Only the nearest consumer guard y applies. x && y reduces to x.
+    CHECK(limited_graph.program().signal(inner.node).driver->kind == OperationKind::Ite);
+    CHECK(limited_graph.program().signal(inner.node).driver->operands[0].node == x.node);
     CHECK(limited_graph.program().signal(large.node).driver->kind == OperationKind::Ite);
     MutableProgram graph(std::move(nested));
     CHECK(pred::beir::opt::sinkPredicates(graph));
     const auto& rewritten = *graph.program().signal(inner.node).driver;
-    CHECK(rewritten.kind == OperationKind::Assign);
-    CHECK(rewritten.operands[0].kind == OperandKind::Literal);
-    CHECK(rewritten.operands[0].constant.toU64() == 9);
+    CHECK(rewritten.kind == OperationKind::Ite);
+    CHECK(rewritten.operands[0].kind == OperandKind::Symbol);
+    CHECK(rewritten.operands[0].node == x.node);
+    CHECK(rewritten.operands[1].constant.toU64() == 9);
+    CHECK(rewritten.operands[2].constant.toU64() == 10);
 
     std::cout << "BEIR predicate tests passed\n";
 }

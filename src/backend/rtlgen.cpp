@@ -938,8 +938,9 @@ private:
         }
         int pad = to_width - from_width;
         if (sign_extend && from_width > 0) {
-            return "({{" + std::to_string(pad) + "{" + value + "[" +
-                   std::to_string(from_width - 1) + "]}}, " + value + "})";
+            // A literal cannot be indexed directly in SystemVerilog.
+            const auto sign = partSelectExpr(value, from_width - 1, from_width - 1);
+            return "({{" + std::to_string(pad) + "{" + sign + "}}, " + value + "})";
         }
         return "({" + std::to_string(pad) + "'h0, " + value + "})";
     }

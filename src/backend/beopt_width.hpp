@@ -1168,8 +1168,20 @@ inline bool applyComprehensiveWidths(MutableProgram& graph,
     program.signals.reserve(original_count * 3 + 8);
     bool changed = false;
 
+    // A known-zero high bit can be the sign bit of a later signed use.
+    // Narrowing zext(x) to x and then sign-extending it changes that value.
+    std::vector<bool> preserve_sign(original_count, false);
+    for (const auto& signal : program.signals) {
+        if (!signal.driver) continue;
+        for (const auto& operand : signal.driver->operands) {
+            if (operand.kind == OperandKind::Symbol && operand.node < original_count &&
+                (operand.signed_view || signal.driver->kind == OperationKind::SExt))
+                preserve_sign[operand.node] = true;
+        }
+    }
+
     for (NodeId id : order) {
-        if (id >= original_count) continue;
+        if (id >= original_count || preserve_sign[id]) continue;
         Signal& signal = program.signal(id);
         if (!signal.driver || signal.type.isArray() || graph.isObservable(signal)) continue;
         int old_width = widthOf(signal.type);

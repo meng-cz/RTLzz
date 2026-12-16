@@ -19,8 +19,8 @@ cmake -S . -B build
 cmake --build build --target predicate-expand -j2
 ```
 
-`CMakeLists.txt` also discovers every direct `testv2/*.cpp` file and builds each
-one as an executable under `build/testv2/`.
+`CMakeLists.txt` also discovers direct `testv2/*.cpp` and
+`testv2/clang18/*.cpp` files and builds each one as an executable under `build/testv2/`.
 
 ## Run
 
@@ -41,23 +41,26 @@ Supported output formats are:
 
 ## Test
 
+Run **lite after each development change** and **full before every version
+commit**. From the RTLzz directory, use either command below.
+
 ```bash
-cmake --build build -j2
-python3 scripts/differential_rtl.py testv2/fixtures/int_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/flatten_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/controlflow_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/inline_misc.logic.cpp --top hls_main --cases 100
+bash regression.sh          # lite (default)
+bash regression.sh full
 ```
 
-Pass `--circt` to run the same C++/RTL differential test through the CIRCT
-backend. `regression.sh` scans combinational fixtures with both native and CIRCT emitters,
-then scans `testv2/fixtures/pipeline_misc/` with both backends at every
-internal register count from 1 through 8. Unit fixtures are kept in
-`testv2/unit_fixtures/` and are only read by their stage tests. The summary counts
-each source/backend/latency combination; any failure gives a nonzero exit status.
-Run `bash regression.sh` or `source regression.sh` from this directory. The
-differential harness resolves actual RTL port declarations, including CIRCT
-keyword renaming, while retaining the original source names in the oracle.
+Both levels build the required tools and check native and CIRCT output against
+C++ with Verilator. Lite exercises representative combinational and pipelined
+designs. Full adds all stage tests, optimized and unoptimized combinational
+RTL, and long pipeline simulations with reset and valid signals. It also
+exhausts small input domains for [operator and language tests](scripts/README.md#operator-and-language-tests)
+and checks which compiler stage rejects each invalid program.
+
+Use `--no-circt` for a local native-only check. Run the full suite with both
+backends before committing a version. See the [regression guide](scripts/README.md)
+for dependencies, coverage, logs and commands to reproduce individual cases.
+
+## Output and optimization
 
 Use `--release` (or `-r`) with RTL output to suppress all debug sidecar files,
 including error snapshots. It takes precedence over `--rtl-debug-file`, regardless
@@ -80,9 +83,7 @@ Static `WriteSlice` chains are combined into one flat composition when their
 intermediate values have a single live user. Overlapping writes preserve
 last-write-wins behavior, uncovered ranges come from the original value, and
 the pass is bounded to 32 updates and 64 composed pieces by default.
-Boolean control normalization rewrites side-effect-free one-bit `Ite` nodes
-created by short-circuit and Boolean phi lowering into AND/OR/NOT form. It then
-flattens and balances Boolean trees and applies constant, idempotence,
-complement, absorption, and one-complement consensus identities. General
-priority muxes whose branches cannot be represented by these identities remain
-as `Ite` nodes.
+Boolean control normalization lowers single-bit Boolean logic, including
+one-bit muxes with Boolean inputs, to AND gates and inversions. The optimizer
+preserves the mux truth table and treats wide data operations as separate
+inputs to the Boolean network.
