@@ -39,6 +39,42 @@ Supported output formats are:
 - `beir`: textual backend IR after V2 lowering and BEIR optimization.
 - `portmeta`: JSON port metadata used by RTL differential testing.
 
+## Arithmetic decomposition in the C++ API
+
+Set `CompileOptions::decomp = true` with `register_stages > 0` to let the
+scheduler split wide products and carry chains. The default is off. Both
+emitters consume the same scheduled BEIR. External capture still takes
+`register_stages + 1` cycles and `port_stages` remain fixed.
+
+The search considers up to 16 high-cost operations on the live DAG. It
+tries rectangular partial products up to 4 by 4, balanced reduction trees,
+and up to eight equal or unequal carry segments for addition, subtraction
+and one-bit carry-in addition. It evaluates joint plans first, then varies
+one operation at a time. The original DAG remains a candidate.
+
+A C++ caller can set coefficients for individual operations, for example
+
+```cpp
+auto& mul = options.delay_model[rtlzz::PipelineOperation::Multiply];
+mul.minimum = 1;
+mul.per_root_product = 0.075;
+mul.per_compressor_level = 0.125;
+```
+
+A scalar in `operation_delay_weights` takes priority over an entry in
+`delay_model`. Each coefficient rule replaces the entire built-in rule.
+Both intact and split graphs use the same overrides. The VUL frontend
+loads these rules from XML. Standalone rtlzz needs no configuration file.
+
+For operations without overrides, with decomposition enabled, a multiply with effective
+input widths A and B costs `max(1, 3 * sqrt(A * B) / 32)`. An addition or
+subtraction of result width W costs `max(0.25, W / 64)`. Static extracts,
+concatenation and extensions are wiring. Explicit operation weights take
+precedence. Compare `PipelineReport::intact_delay` with `final_delay` under
+this model. `decompositions` lists selected tiles or segment widths from
+low to high. These estimates guide a bounded search. Use synthesis and
+static timing analysis to check the target device.
+
 ## Test
 
 Run **lite after each development change** and **full before every version

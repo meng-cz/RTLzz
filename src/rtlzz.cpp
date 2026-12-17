@@ -136,6 +136,8 @@ CompileResult compileSource(const CompileOptions& options, OutputKind output_kin
     config.unroll_limit = options.unroll_limit;
     config.pipeline.emplace();
     config.pipeline->register_stages = options.register_stages;
+    config.pipeline->decomp = options.decomp;
+    config.pipeline->delay_model = options.delay_model;
     config.pipeline->port_stages = options.port_stages;
     config.pipeline->clock_name = options.clock_name;
     config.pipeline->input_valid_name = options.input_valid_name;

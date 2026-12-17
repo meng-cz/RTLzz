@@ -24,12 +24,25 @@ enum class PipelineOperation {
     Aggregate, Call,
 };
 
+// Coefficients in relative delay units. Each rule replaces the entire
+// default for one operation. A scalar operation_delay_weights override wins.
+struct PipelineDelay {
+    double base = 0, minimum = 0;
+    double per_bit = 0, per_level = 0;
+    double per_input = 0, per_select_level = 0;
+    double per_root_product = 0, per_compressor_level = 0;
+    double per_fanout_level = 0;
+};
+using PipelineDelayModel = std::map<PipelineOperation, PipelineDelay>;
+const char* pipelineOperationName(PipelineOperation operation);
+
 // Scheduling estimates and actual internal-register storage, excluding external
 // boundary registers and combinational area. Available even without RTL debug.
 struct PipelineReport {
     // Longest stage cost before register-area optimization.
     double baseline_delay = 0;
-    // Hard cap: baseline_delay * (1 + timing_relaxation_ratio).
+    // Hard cap: baseline_delay * (1 + timing_relaxation_ratio), also
+    // bounded by intact_delay if arithmetic was decomposed.
     double allowed_delay = 0;
     // Longest stage cost in the selected schedule.
     double final_delay = 0;
@@ -45,6 +58,9 @@ struct PipelineReport {
     // scalar uses ceil(width/64) little-endian limbs. Array elements are
     // concatenated in row-major order, with each element independently padded.
     std::map<std::string, std::vector<std::uint64_t>> output_reset_values;
+    // With decomp, compare against the intact DAG under the same delay model.
+    double intact_delay = 0;
+    std::vector<std::string> decompositions;
 };
 
 enum class RtlDebugMode {
@@ -125,7 +141,7 @@ struct CompileOptions {
     // ports connected to external input-register Q / output-register D.
     // Input launched at edge k settles at output after edge k+N; an external
     // output register captures it at k+N+1. No ready or stalling; valid and reset are opt-in below;
-    // Without reset, ignore outputs until the pipeline fills. Operations are indivisible.
+    // Without reset, ignore outputs until the pipeline fills. By default operations are indivisible.
     // Must be non-negative.
     int register_stages = 0;
     // Rising-edge clock port added only when register_stages > 0. Must be a
@@ -133,7 +149,8 @@ struct CompileOptions {
     // rtl_module_body mode, include {clock_name, external_clock} in bindings.
     std::string clock_name = "clk";
     // Override relative combinational costs (finite, non-negative), not physical
-    // time or operation cycle counts. Unspecified operations cost 1, Assign 0,
+    // time or cycle counts. Without a delay_model rule or decomposition,
+    // standalone defaults are 1, Assign 0,
     // Multiply 3; input PortRead wiring always costs 0. Constant-only subgraphs
     // require no pipeline storage and contribute no transaction-path delay.
     std::map<PipelineOperation, double> operation_delay_weights;
@@ -166,6 +183,11 @@ struct CompileOptions {
     // Override ordinary input (0) and output (register_stages) placement.
     // All elements of a port share a zero-based combinational stage.
     std::map<std::string, int> port_stages;
+    // Search width-aware arithmetic decompositions before scheduling.
+    bool decomp = false;
+    // Per-operation coefficients shared by intact and decomposed graphs.
+    // Explicit scalar weights take precedence over these rules.
+    PipelineDelayModel delay_model;
 };
 
 struct CompileResult {

@@ -1,4 +1,5 @@
 #include "backend/pipeline.hpp"
+#include "backend/pipeline_delay.hpp"
 #include "backend/rtlgen.hpp"
 #include "rtlzz.hpp"
 
@@ -89,6 +90,117 @@ static void testTradeoff() {
     auto zero_cost = pipeline::build(p, o);
     CHECK(zero_cost.report.final_delay == 0);
     CHECK(zero_cost.report.register_bits == 1);
+}
+
+static void testDelayModel() {
+    using K = rtlzz::PipelineOperation;
+    Program p;
+    auto a = input(p, "a", 13), b = input(p, "b", 9);
+    auto product = node(p, "product", 22, OperationKind::Binary, {ref(p,a), ref(p,b)}, OpCode::Mul);
+    output(p, "result", product);
+    pipeline::Options o;
+    o.register_stages = 2;
+    auto& mul = o.delay_model[K::Multiply];
+    mul.base = 0.5;
+    mul.per_bit = 0.25;
+    mul.per_level = 2;
+    mul.per_input = 4;
+    mul.per_root_product = 0.5;
+    mul.per_compressor_level = 0.75;
+    mul.per_fanout_level = 3;
+    // 22 result bits, 5 tree levels, two operands, 9 -> 6 -> 4 -> 3 -> 2 rows.
+    const double expected = 0.5 + 22*0.25 + 5*2 + 4 + std::sqrt(117.0)*0.5 + 4*0.75;
+    CHECK(std::abs(pipeline::build(p,o).report.final_delay - expected) < 1e-12);
+    auto op = *p.signal(product).driver;
+    CHECK(std::abs(pipeline::estimateDelay(p, op, o, 5) - expected - 9) < 1e-12);
+    mul.minimum = 50;
+    CHECK(pipeline::estimateDelay(p, op, o, 5) == 59);
+    o.operation_delay_weights[K::Multiply] = 7;
+    CHECK(pipeline::build(p,o).report.final_delay == 7);
+    op.op = OpCode::Eq;
+    op.type.width = 1;
+    o.delay_model[K::Equal].per_level = 2;
+    CHECK(pipeline::estimateDelay(p, op, o, 1) == 8);
+    op.op = OpCode::Shl;
+    op.type.width = 13;
+    o.delay_model[K::ShiftLeft].per_select_level = 3;
+    CHECK(pipeline::estimateDelay(p, op, o, 1) == 12);
+    op.operands[1].type.width = 2;
+    CHECK(pipeline::estimateDelay(p, op, o, 1) == 6);
+    op.operands[1].kind = OperandKind::Literal;
+    CHECK(pipeline::estimateDelay(p, op, o, 1) == 0);
+    op.kind = OperationKind::Lookup;
+    op.op = OpCode::None;
+    op.operands[0].type.array_dims = {3, 5};
+    op.operands[1] = ref(p,b);
+    o.delay_model[K::Lookup].per_select_level = 3;
+    CHECK(pipeline::estimateDelay(p, op, o, 1) == 12);
+    for (double bad : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        mul.per_bit = bad;
+        bool rejected = false;
+        try { pipeline::build(p, o); } catch (const std::runtime_error&) { rejected = true; }
+        CHECK(rejected);
+    }
+}
+
+static void testDecomposition() {
+    Program p; p.function_name = "wide";
+    auto x = input(p, "x", 97), y = input(p, "y", 73);
+    auto a = ref(p, x), b = ref(p, y);
+    a.signed_view = true;
+    auto product = node(p, "product", 170, OperationKind::Binary, {a,b}, OpCode::Mul);
+    output(p, "result", product);
+    pipeline::Options o;
+    o.register_stages = 3;
+    CHECK(pipeline::build(p, o).report.decompositions.empty());
+    o.decomp = true;
+    auto split = pipeline::build(p, o);
+    CHECK(split.report.decompositions.size() == 1);
+    CHECK(split.report.final_delay < split.report.intact_delay);
+    CHECK(pipeline::emitText(split) == pipeline::emitText(pipeline::build(p, o)));
+    int products = 0, first = 4, last = -1;
+    for (const auto& signal : split.combinational.signals) {
+        if (!signal.driver) continue;
+        if (signal.driver->op == OpCode::Mul) {
+            ++products;
+            CHECK(signal.type.width < 170);
+            first = std::min(first, split.stages[signal.id]);
+        }
+        if (signal.driver->op == OpCode::Add) last = std::max(last, split.stages[signal.id]);
+    }
+    CHECK(products > 1 && first < last);
+    // A response and its dependent request in the same stage leave no cut.
+    o.port_stages = {{"x", 2}, {"y", 2}, {"result", 2}};
+    CHECK(pipeline::build(p, o).report.decompositions.empty());
+    o.port_stages.clear();
+    o.operation_delay_weights[rtlzz::PipelineOperation::Multiply] = 0;
+    CHECK(pipeline::build(p, o).report.decompositions.empty());
+    o.operation_delay_weights.clear();
+    o.register_stages = 0;
+    CHECK(pipeline::build(p, o).report.decompositions.empty());
+}
+
+static void testWideProductReset() {
+    // (-1) * (2^193-1) at full precision. The reference uses the original
+    // BEIR multiplier, evaluated by APInt without any decomposition.
+    Program p; p.function_name = "wide_reset";
+    auto x = input(p, "x", 257), y = input(p, "y", 193);
+    auto a = ref(p, x), b = ref(p, y);
+    a.signed_view = true;
+    output(p, "result", node(p, "product", 450, OperationKind::Binary, {a,b}, OpCode::Mul));
+    pipeline::Options options;
+    options.reset_enabled = true;
+    const auto ones = ~std::uint64_t{0};
+    options.input_reset_values = {{"x", {ones, ones, ones, ones, 1}}, {"y", {ones, ones, ones, 1}}};
+    auto expected = pipeline::build(p, options).report.output_reset_values;
+    options.decomp = true;
+    for (int stages : {1, 3, 7}) {
+        options.register_stages = stages;
+        auto split = pipeline::build(p, options);
+        CHECK(split.report.decompositions.size() == 1);
+        CHECK(split.report.final_delay < split.report.intact_delay);
+        CHECK(split.report.output_reset_values == expected);
+    }
 }
 
 static void testPortStages() {
@@ -263,7 +375,7 @@ int main(int argc, char** argv) {
         else artifact = argv[i];
     }
 
-    testTradeoff(); testPortStages(); testAlignment(); testApiAndErrors(compare_backends);
+    testTradeoff(); testDelayModel(); testDecomposition(); testWideProductReset(); testPortStages(); testAlignment(); testApiAndErrors(compare_backends);
     if (!artifact.empty()) emitBodyTestbench(artifact);
     std::cout << "pipeline tests passed\n";
 }

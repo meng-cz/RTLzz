@@ -10,6 +10,7 @@
 - 公开 API 声明；实现和内部配置转换位于 `src/rtlzz.cpp`，公开头文件仅依赖标准库。
 - 提供 `rtlzz::CompileOptions`、`rtlzz::CompileResult`、强类型 `PipelineOperation` 和 `PipelineReport`。
 - `CompileOptions::port_stages` 按端口名指定从 0 开始的计算级，未指定的输入、输出分别位于首级和末级。
+- `CompileOptions::decomp` 控制可选宽算术拆分。`PipelineReport::intact_delay` 和 `decompositions` 记录原图估算和选定的分块或分段。
 - 流水线配置直接展开于 `CompileOptions`：N 个内部寄存器级、时钟、相对运算成本和时序容差（默认 5%）；N=0 保留组合路径。可选 reset 配置指定名称、极性和输入初值；`input_valid_name` / `output_valid_name` 成对指定 bool 标量端口，输出由后端独占驱动。
 - `PipelineReport::output_reset_values` 按端口名返回低位 limb 在前的初值；数组按 row-major 顺序逐元素独立补齐 limb。
 - `CompileOptions::progress_callback` 是可选状态回调，逐阶段报告 frontend、逐轮报告 backend optimizer；未设置时 API 保持静默。
@@ -288,10 +289,19 @@
 ### `src/backend/pipeline.hpp` / `src/backend/pipeline.cpp`
 - 独立流水线 IR 保留组合 BEIR、节点阶段、物化图及寄存器 D/Q 边界表。
 - `Graph` 将端口级数固定在每个元素节点上。调度和代价评估均检查固定级数，拒绝未知端口、越界级数和逆向数据依赖。
-- 确定性搜索时序基准，并在相对时序容差硬约束内局部移动节点，减少实际寄存器总位数；不拆分单个运算。
+- `minimumDelay` 二分搜索可行的最长级延迟，供候选比较与最终调度复用。`build` 在启用 `decomp` 时先选择计算图，再在生产者与消费者允许的级数范围内移动节点以减少寄存器位数。
 - 对齐数据、条件、索引和数组依赖，共享延迟链，常量不插寄存器；物化后不运行组合 BEOPT。
 - 数据物化后生成独立 valid 链，各数据寄存器由来源阶段 valid 使能，直接 valid 引用重定向至计算阶段节点；valid 每周期推进，报告包含完整链位数。
 - 报告各级估计延迟和寄存器位数；输出保持外部寄存器 D wire，N 个内部级对应外部输出采样 N+1 周期。
+
+### `src/backend/pipeline_delay.hpp` / `src/backend/pipeline_delay.cpp`
+- `pipelineOperationName` 提供操作的配置名。`validateDelayModel` 检查 `PipelineDelayModel` 的操作和系数。`estimateDelay` 按固定权重覆盖、用户规则、内置默认值的顺序选择代价。
+- `cost` 按位宽、树深度、输入数、选择级、乘法规模、压缩级和扇出计算代价。`multiplyOperand` 还原前端扩展之前的有效输入，供估算和分块复用。
+
+### `src/backend/pipeline_decomp.hpp` / `src/backend/pipeline_decomp.cpp`
+- `select` 识别乘法前的扩展，按代价选择候选运算，并调用全图调度回调比较原图、联合拆分和逐点调整的结果。
+- `variants` 提供矩形乘法分块和等宽或不等宽进位分段。`Builder::multiply` 生成含符号位处理、对齐和截断的部分积加法树。`Builder::add` 生成加法、减法和单比特带进位加法的分段进位链。
+- `rewrite` 追加临时节点，保留原节点编号、端口和扇出，返回调试报告中的拆分说明。
 
 ### `src/backend/pipeline_valid.hpp` / `src/backend/pipeline_valid.cpp`
 - 在 frontend 中校验 valid 端口名、bool 标量类型和方向，禁止用户访问由后端独占的 valid 输出。

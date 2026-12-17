@@ -1,4 +1,6 @@
 #include "backend/pipeline.hpp"
+#include "backend/pipeline_decomp.hpp"
+#include "backend/pipeline_delay.hpp"
 #include "backend/rtl_names.hpp"
 
 #include <algorithm>
@@ -14,61 +16,6 @@ namespace pred::pipeline {
 namespace {
 using namespace beir;
 using Key = rtlzz::PipelineOperation;
-
-Key key(const Operation& op) {
-    if (op.kind == OperationKind::Binary || op.kind == OperationKind::Unary) switch (op.op) {
-    case OpCode::Add: return Key::Add;
-    case OpCode::Sub: return Key::Subtract;
-    case OpCode::Mul: return Key::Multiply;
-    case OpCode::Div: return Key::Divide;
-    case OpCode::Mod: return Key::Modulo;
-    case OpCode::BitAnd: return Key::BitAnd;
-    case OpCode::BitOr: return Key::BitOr;
-    case OpCode::BitXor: return Key::BitXor;
-    case OpCode::LogicAnd: return Key::LogicalAnd;
-    case OpCode::LogicOr: return Key::LogicalOr;
-    case OpCode::Eq: return Key::Equal;
-    case OpCode::Ne: return Key::NotEqual;
-    case OpCode::Lt: return Key::Less;
-    case OpCode::Le: return Key::LessEqual;
-    case OpCode::Gt: return Key::Greater;
-    case OpCode::Ge: return Key::GreaterEqual;
-    case OpCode::Shl: return Key::ShiftLeft;
-    case OpCode::Shr: return Key::ShiftRight;
-    case OpCode::LogicNot: return Key::LogicalNot;
-    case OpCode::BitNot: return Key::BitNot;
-    case OpCode::Neg: return Key::Negate;
-    case OpCode::None: break;
-    }
-    switch (op.kind) {
-    case OperationKind::Assign: return Key::Assign;
-    case OperationKind::AddCarry: return Key::AddCarry;
-    case OperationKind::Ite: return Key::Mux;
-    case OperationKind::Case: return Key::Case;
-    case OperationKind::Lookup: return Key::Lookup;
-    case OperationKind::ArrayAccess: return Key::ArrayAccess;
-    case OperationKind::Cast: return Key::Cast;
-    case OperationKind::ZExt: return Key::ZeroExtend;
-    case OperationKind::SExt: return Key::SignExtend;
-    case OperationKind::Trunc: return Key::Truncate;
-    case OperationKind::Slice: return Key::Slice;
-    case OperationKind::BitSelect: return Key::BitSelect;
-    case OperationKind::WriteSlice: return Key::WriteSlice;
-    case OperationKind::WriteBit: return Key::WriteBit;
-    case OperationKind::Concat: return Key::Concat;
-    case OperationKind::Repeat: return Key::Repeat;
-    case OperationKind::ReduceOr: return Key::ReduceOr;
-    case OperationKind::ReduceAnd: return Key::ReduceAnd;
-    case OperationKind::ReduceXor: return Key::ReduceXor;
-    case OperationKind::DynamicBitSelect: return Key::DynamicBitSelect;
-    case OperationKind::DynamicSlice: return Key::DynamicSlice;
-    case OperationKind::DynamicWriteSlice: return Key::DynamicWriteSlice;
-    case OperationKind::DynamicWriteBit: return Key::DynamicWriteBit;
-    case OperationKind::Aggregate: return Key::Aggregate;
-    case OperationKind::Call: return Key::Call;
-    default: throw std::runtime_error("pipeline: unsupported operation cost key");
-    }
-}
 
 std::uint64_t bits(const ValueType& type) {
     if (type.width <= 0) throw std::runtime_error("pipeline: invalid signal width");
@@ -170,10 +117,7 @@ struct Graph {
                 if (v.kind != OperandKind::Literal &&
                     (v.kind != OperandKind::Symbol || !constant[v.node])) constant[id] = false;
             if (constant[id]) continue;
-            auto k = key(op);
-            auto it = options.operation_delay_weights.find(k);
-            costs[id] = it != options.operation_delay_weights.end() ? it->second
-                : k == Key::Assign ? 0 : k == Key::Multiply ? 3 : 1;
+            costs[id] = estimateDelay(p, op, options, users[id].size());
         }
     }
 
@@ -239,9 +183,28 @@ struct Graph {
         return r;
     }
 };
+
+Report minimumDelay(const Graph& g, std::vector<int>& baseline) {
+    double upper = 0, lower = 0;
+    for (auto id : g.order) {
+        upper += g.costs[id]; lower = std::max(lower, g.costs[id]);
+    }
+    if (!std::isfinite(upper)) throw std::runtime_error("pipeline: delay sum overflow");
+    if (!g.schedule(upper, baseline)) throw std::runtime_error("pipeline: no feasible schedule (backwards dependency between stage anchors)");
+    // Monotonic earliest-stage feasibility; keep the feasible upper endpoint.
+    for (int i = 0; i < 64 && lower < upper; ++i) {
+        double middle = lower + (upper - lower) / 2;
+        if (middle == lower || middle == upper) break;
+        std::vector<int> candidate;
+        if (g.schedule(middle, candidate)) { upper = middle; baseline = std::move(candidate); }
+        else lower = middle;
+    }
+    return g.evaluate(baseline);
+}
 } // namespace
 
 void validateOptions(const Options& o) {
+    validateDelayModel(o.delay_model);
     if (o.register_stages < 0 || o.register_stages == std::numeric_limits<int>::max())
         throw std::runtime_error("pipeline: register_stages must be non-negative and less than INT_MAX");
     if (!std::isfinite(o.timing_relaxation_ratio) || o.timing_relaxation_ratio < 0)
@@ -269,11 +232,23 @@ void validateOptions(const Options& o) {
     }
 }
 
-Program build(const beir::Program& program, const Options& options) {
+Program build(const beir::Program& input, const Options& options) {
     validateOptions(options);
     Program result;
     result.options = options;
-    result.combinational = program;
+    result.combinational = input;
+    Report selection;
+    if (options.decomp && options.register_stages > 0) {
+        Graph original(input, options);
+        std::vector<NodeId> eligible;
+        for (auto id : original.order)
+            if (!original.input[id] && !original.constant[id]) eligible.push_back(id);
+        decomp::select(result.combinational, eligible, original.costs, [&](const beir::Program& candidate) {
+            std::vector<int> stages;
+            return minimumDelay(Graph(candidate, options), stages);
+        }, selection);
+    }
+    const auto& program = result.combinational;
     result.rtl_program = program;
     if (!options.register_stages && !options.reset_enabled && options.input_valid_name.empty() && options.port_stages.empty()) return result;
     Graph g(program, options);
@@ -299,24 +274,9 @@ Program build(const beir::Program& program, const Options& options) {
         initializeResetValues(result);
         return result;
     }
-    double upper = 0, lower = 0;
-    for (auto id : g.order) {
-        upper += g.costs[id]; lower = std::max(lower, g.costs[id]);
-    }
-    if (!std::isfinite(upper)) throw std::runtime_error("pipeline: delay sum overflow");
-    std::vector<int> baseline;
-    if (!g.schedule(upper, baseline)) throw std::runtime_error("pipeline: no feasible schedule (backwards dependency between stage anchors)");
-    // Monotonic earliest-stage feasibility; keep the feasible upper endpoint.
-    for (int i = 0; i < 64 && lower < upper; ++i) {
-        double middle = lower + (upper - lower) / 2;
-        if (middle == lower || middle == upper) break;
-        std::vector<int> candidate;
-        if (g.schedule(middle, candidate)) { upper = middle; baseline = std::move(candidate); }
-        else lower = middle;
-    }
-    result.stages = baseline;
-    auto before = g.evaluate(baseline);
-    const double allowed = before.final_delay * (1 + options.timing_relaxation_ratio);
+    auto before = minimumDelay(g, result.stages);
+    double allowed = before.final_delay * (1 + options.timing_relaxation_ratio);
+    if (!selection.decompositions.empty()) allowed = std::min(allowed, selection.intact_delay);
     if (!std::isfinite(allowed)) throw std::runtime_error("pipeline: timing allowance overflow");
     auto current = before;
     for (;;) {
@@ -325,8 +285,15 @@ Program build(const beir::Program& program, const Options& options) {
         int best_stage = 0;
         for (auto id : g.order) {
             if (g.input[id] || g.output[id] || g.constant[id]) continue;
+            // Expanded trees can have hundreds of temporary signals. Only
+            // consider stages within the producer/consumer interval.
+            int first = 0, last = g.last;
+            for (const auto& v : program.signal(id).driver->operands)
+                if (v.kind == OperandKind::Symbol && !g.constant[v.node])
+                    first = std::max(first, result.stages[v.node]);
+            for (auto user : g.users[id]) last = std::min(last, result.stages[user]);
             int original = result.stages[id];
-            for (int stage = 0; stage <= g.last; ++stage) {
+            for (int stage = first; stage <= last; ++stage) {
                 if (stage == original) continue;
                 result.stages[id] = stage;
                 auto candidate = g.evaluate(result.stages);
@@ -342,6 +309,8 @@ Program build(const beir::Program& program, const Options& options) {
         result.stages[best_node] = best_stage; current = std::move(best);
     }
     result.report = current;
+    result.report.intact_delay = selection.intact_delay;
+    result.report.decompositions = std::move(selection.decompositions);
     result.report.baseline_delay = before.final_delay;
     result.report.allowed_delay = allowed;
     result.report.baseline_register_bits = before.register_bits;
@@ -510,6 +479,10 @@ std::string emitReport(const Program& p) {
        << "baseline register bits " << p.report.baseline_register_bits << "\n"
        << "register bits " << p.report.register_bits << "\n"
        << "register count " << p.report.register_count << "\n";
+    if (p.options.decomp) {
+        os << "decomp intact delay " << p.report.intact_delay << "\n";
+        for (const auto& plan : p.report.decompositions) os << "decomp " << plan << "\n";
+    }
     if (!p.valid_nodes.empty()) os << "valid input " << p.options.input_valid_name << " output " << p.options.output_valid_name
         << " internal registers " << p.valid_nodes.size()-1 << "\n";
     for (std::size_t i = 0; i < p.report.stage_delays.size(); ++i)
