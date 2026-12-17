@@ -26,6 +26,7 @@ EXHAUSTIVE = {
     COVERAGE / "expression_edges.logic.cpp": 256,
     COVERAGE / "capture_edges.logic.cpp": 256,
     COVERAGE / "aggregate_edges.logic.cpp": 256,
+    COVERAGE / "indexed_terminators.logic.cpp": 256,
 }
 # All other lite configurations go through metadata validation and lint.
 SMOKE = {
@@ -33,6 +34,7 @@ SMOKE = {
     FIXTURES / "int_misc.logic.cpp": {""},
     COVERAGE / "expression_edges.logic.cpp": {"", "-no-opt"},
     COVERAGE / "capture_edges.logic.cpp": {""},
+    COVERAGE / "indexed_terminators.logic.cpp": {""},
     PIPELINE / "arithmetic_mux_lookup.logic.cpp": {"-n2"},
 }
 BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
@@ -40,7 +42,9 @@ BENCHES = {"pipeline-test": "body_testbench", "pipeline-reset-test": "reset_tb",
 
 
 def configurations(source, full):
-    count = EXHAUSTIVE.get(source, 512) if full or source == COVERAGE / "capture_edges.logic.cpp" else 32
+    exhaustive_lite = source in (COVERAGE / "capture_edges.logic.cpp",
+                                 COVERAGE / "indexed_terminators.logic.cpp")
+    count = EXHAUSTIVE.get(source, 512) if full or exhaustive_lite else 32
     if PIPELINE in source.parents:
         for depth in (range(9) if full else [0, 2, 3, 8]):
             options = ["--latency", str(depth)]

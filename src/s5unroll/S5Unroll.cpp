@@ -1389,16 +1389,18 @@ Terminator cloneAndRewriteTerminator(const Terminator& term,
                                      const LoopAnalysis& analysis,
                                      std::uint64_t iteration_value) {
     auto out = term;
-    replaceOperandDerived(out.condition, state, analysis, iteration_value);
-    replaceOperandDerived(out.switch_value, state, analysis, iteration_value);
+    // Array subscripts are shared pointers. Substituting an induction value
+    // in a shallow copy would freeze the original CFG at the first index.
+    auto rewrite = [&](Operand& operand) {
+        operand = deepCopyOperand(operand);
+        replaceOperandDerived(operand, state, analysis, iteration_value);
+    };
+    rewrite(out.condition);
+    rewrite(out.switch_value);
     for (auto& target : out.switch_targets) {
-        if (target.value) {
-            replaceOperandDerived(target.value.value(), state, analysis, iteration_value);
-        }
+        if (target.value) rewrite(*target.value);
     }
-    if (out.return_value) {
-        replaceOperandDerived(out.return_value.value(), state, analysis, iteration_value);
-    }
+    if (out.return_value) rewrite(*out.return_value);
     return out;
 }
 

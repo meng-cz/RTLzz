@@ -38,9 +38,11 @@ Five configurations per backend compare 32 inputs against C++:
 - `coverage/expression_edges` with and without optimizations, including sign preservation when narrowing folded constants
 - `pipeline_misc/arithmetic_mux_lookup` with two internal register boundaries
 
-Lite also checks all 256 inputs of `coverage/capture_edges` with default
-optimizations. At `x = 119`, the captured value `x + 9` reaches 128. Losing
-the carry changes `values[7]` from 846 to 718.
+Lite also checks all 256 inputs of `coverage/capture_edges` and
+`coverage/indexed_terminators` with default optimizations. In the capture
+test at `x = 119`, the captured value `x + 9` reaches 128. Losing the carry
+changes `values[7]` from 846 to 718. In the subscript test at `x = 1`,
+reusing the first slot in all four iterations changes `fields[0]` from 1 to 15.
 
 The other configurations use `--lint-only` to validate metadata and run
 Verilator without compiling a simulator. Their logs start with `lint-`.
@@ -80,7 +82,8 @@ one backend and one optimization setting.
 | `loop_edges` | All 512 | Signed and reversed bounds, zero and single trips, non-unit steps, narrow counters with integer promotion and wraparound, crossing bit 63, nested exits and a guarded switch |
 | `expression_edges` | All 256 | Single evaluation of indexed assignments, right-before-left sequencing, reference binding, same-width signed and unsigned overloads, integer promotions, Boolean conversions, unary operators, signed comparisons and arithmetic shifts |
 | `capture_edges` | All 256 | Capture time for scalars, structs and arrays, mixed capture modes, shadowing, mutable closure state, nested calls and a fresh capture per iteration |
-| `aggregate_edges` | All 256 | Partial array and designated initialization, default members, multidimensional writes, aggregate copies, temporary reads, signed enums, a switch without a default and a constant lookup table |
+| `aggregate_edges` | All 256 | Partial array and designated initialization, default members, multidimensional writes, aggregate copies, indexed branch conditions in unrolled loops, temporary reads, signed enums, a switch without a default and a constant lookup table |
+| `indexed_terminators` | All 256 | Per-iteration array reads in branches, a descending switch loop and early returns, including multidimensional, indirect and iteration-local runtime indices |
 | `builtin_operators` | 512 | Builtin unsigned arithmetic, all ten compound assignments, prefix and postfix updates, narrowing and widening casts, constant division and remainder |
 | `word_boundaries` | 512 | 65-bit operands, a 129-bit signed extension, arithmetic and logical shifts, and static and dynamic updates across word boundaries in a 130-bit result |
 

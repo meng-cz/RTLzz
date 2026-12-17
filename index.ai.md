@@ -166,6 +166,7 @@
 - 静态分析并完全展开当前硬件子集支持的循环。按计数器存储位宽更新，按整数提升后的位宽和符号比较边界。
 - 支持 pre-test/post-test loop、nested loop、dynamic continue，以及 dynamic break 的 enable-flag masking。
 - clone loop body 时为声明变量重新分配 function 内唯一 symbol id。
+- 每次展开独立复制分支、switch 和返回值中的数组下标，再代入本次迭代值。
 
 ## S6 Inline
 

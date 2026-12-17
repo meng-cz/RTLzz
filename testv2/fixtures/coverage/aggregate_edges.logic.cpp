@@ -4,7 +4,9 @@
 #pragma input_port x
 uint8_t x;
 #pragma output_port fields
-std::array<uint32_t, 10> fields;
+std::array<uint32_t, 12> fields;
+
+struct Slot { bool busy; };
 
 enum class Kind : int8_t { Minus = -1, Zero = 0, Plus = 1 };
 
@@ -51,4 +53,17 @@ void hls_main() {
     case Kind::Plus: break;
     }
     fields[9] = value;
+
+    // A direct field read on a branch terminator must use the current
+    // iteration's subscript, including iterations after the first one.
+    std::array<Slot, 8> slots{};
+    for (unsigned k = 0; k < 8; ++k) slots[k].busy = ((x >> k) & 1u) != 0;
+    unsigned free_id = 8;
+    unsigned occupied = 0;
+    for (unsigned k = 0; k < 8; ++k) {
+        if (slots[k].busy) occupied |= 1u << k;
+        else free_id = k;
+    }
+    fields[10] = occupied;
+    fields[11] = free_id;
 }
