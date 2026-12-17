@@ -187,6 +187,9 @@ struct PredicateLimits {
     std::size_t max_partial_nodes_per_candidate = 1024;
     std::size_t max_partial_proofs_per_candidate = 4096;
     std::size_t max_total_partial_proofs = 65536;
+    // Small cones can still have exponentially many SAT branches. A proof
+    // that exhausts this per-polarity budget must leave the mux intact.
+    std::size_t max_sat_search_nodes = 4096;
 };
 
 inline Proof asProof(ProofOutcome outcome) {
@@ -336,6 +339,7 @@ class PredicateRelations {
         std::unordered_map<int, int> formula_var_;
         int atom_base_ = 0;
         bool limit_exceeded_ = false;
+        std::size_t search_limit_;
 
         void clause(std::initializer_list<int> literals) {
             clauses_.emplace_back(literals);
@@ -385,7 +389,9 @@ class PredicateRelations {
             }
             return true;
         }
-        bool search() {
+        std::optional<bool> search(std::size_t& remaining_nodes) {
+            if (!remaining_nodes) return std::nullopt;
+            --remaining_nodes;
             if (!propagate()) return false;
             int choice = 0;
             std::size_t shortest = static_cast<std::size_t>(-1);
@@ -411,16 +417,19 @@ class PredicateRelations {
             }
             if (!choice) return true;
             const std::size_t mark = trail_.size();
-            if (assign(choice) && search()) return true;
-            undo(mark);
-            if (assign(-choice) && search()) return true;
-            undo(mark);
+            for (int literal : {choice, -choice}) {
+                if (assign(literal)) {
+                    auto result = search(remaining_nodes);
+                    if (!result || *result) return result;
+                }
+                undo(mark);
+            }
             return false;
         }
     public:
         SatSolver(const std::vector<Formula>& formulas, const std::vector<Atom>& atoms,
                   const std::vector<std::pair<int, bool>>& facts, int goal,
-                  PredicateLimits limits) {
+                  PredicateLimits limits) : search_limit_(limits.max_sat_search_nodes) {
             // Snapshot formula caches may contain other queries. Encode only
             // nodes reachable from this query's assumptions and goal.
             std::unordered_set<int> seen;
@@ -518,7 +527,8 @@ class PredicateRelations {
             if (!assign(goal_value ? formula_var_.at(goal) : -formula_var_.at(goal))) {
                 undo(0); return false;
             }
-            const bool result = search();
+            auto remaining_nodes = search_limit_;
+            const auto result = search(remaining_nodes);
             undo(0);
             return result;
         }

@@ -118,6 +118,18 @@ int main() {
     CHECK(retried.impliesDetailed(guardedContext(a, true), {wide_or, true})
           == ProofOutcome::Proven);
 
+    // Deciding a && b == false needs a branch. One visited node is
+    // enough for the opposite polarity, which is solved by propagation.
+    PredicateLimits one_node;
+    one_node.max_sat_search_nodes = 1;
+    PredicateRelations bounded(program, true, one_node);
+    const auto polarities = bounded.classifyDetailed(unconditionalContext(), both);
+    CHECK(polarities.first == ProofOutcome::ResourceLimit);
+    CHECK(polarities.second == ProofOutcome::Counterexample);
+    CHECK(bounded.implies(unconditionalContext(), {both, true}) == Proof::Unknown);
+    CHECK(bounded.impliesDetailed(guardedContext(both, true), {a, true})
+          == ProofOutcome::Proven);
+
     // Compare SAT proofs with exhaustive truth tables on a small mixed formula.
     const auto c = signal(program, "c", 1);
     Operation not_driver;
