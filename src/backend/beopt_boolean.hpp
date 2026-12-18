@@ -8,6 +8,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <set>
 #include <queue>
 #include <unordered_map>
@@ -67,9 +68,9 @@ class InputRelations {
     std::map<Edge, Edge> aliases_;
     struct DecoderFact { Operand selector; std::vector<std::uint64_t> value; bool equal; };
     std::map<Edge, DecoderFact> decoders_;
-    std::size_t decoder_revision_ = 0;
+    std::size_t relation_revision_ = 0;
 public:
-    std::size_t decoderRevision() const { return decoder_revision_; }
+    std::size_t relationRevision() const { return relation_revision_; }
     bool equalityDecoder(Edge edge) const {
         auto it = decoders_.find(edge & ~Edge{1});
         return it != decoders_.end() && (it->second.equal != bool(edge & 1));
@@ -92,6 +93,7 @@ public:
         operands_.push_back(operand); ids_.emplace(operand, id); return id;
     }
     void imply(Edge a, Edge b) {
+        ++relation_revision_;
         implications_.emplace(a, b);
         implications_.emplace(b ^ 1, a ^ 1); // Contrapositive.
     }
@@ -163,7 +165,7 @@ public:
         return result;
     }
     void prove(const Program& program) {
-        ++decoder_revision_;
+        ++relation_revision_;
         decoders_.clear();
         for (std::size_t i = 0; i < operands_.size(); ++i) {
             auto c = comparison(operands_[i], program);
@@ -283,8 +285,28 @@ class Dag {
     std::map<Operand, Edge, decltype(&predicate_detail::operandLess)> inputs_{
         &predicate_detail::operandLess};
     mutable std::vector<std::size_t> depths_{0};
-    mutable std::size_t decoder_revision_ = 0;
+    mutable std::size_t relation_revision_ = 0;
     mutable std::map<Edge, std::unordered_map<std::size_t, int>> decoder_values_;
+    // Adjacent gates repeatedly ask about the same two subgraphs. Cache
+    // completed proofs across queries, with fixed space and exact edge keys.
+    // Collisions only evict entries. The per-query memo still handles them.
+    struct Proof { Edge a = 0, b = 0; bool result = false; };
+    mutable std::vector<Proof> proofs_;
+    struct EdgePairHash {
+        std::size_t operator()(const std::pair<Edge, Edge>& edges) const {
+            std::uint64_t seed = edges.first;
+            hashCombine(seed, edges.second);
+            return seed;
+        }
+    };
+    using QueryMemo = std::pmr::unordered_map<std::pair<Edge, Edge>, bool, EdgePairHash>;
+
+    void refreshRelations() const {
+        if (relation_revision_ == relations_->relationRevision()) return;
+        decoder_values_.clear();
+        proofs_.clear();
+        relation_revision_ = relations_->relationRevision();
+    }
 public:
     std::size_t depth(Edge root) const {
         // Nodes are immutable and topologically appended. Cache their actual
@@ -301,9 +323,7 @@ public:
         if (!relations_->equalityDecoder(fact)) return {};
         // Three-valued cofactor of a shared decoder DAG, on an explicit stack.
         // Its linear work is separate from the generic recursive proof budget.
-        if (decoder_revision_ != relations_->decoderRevision()) {
-            decoder_values_.clear(); decoder_revision_ = relations_->decoderRevision();
-        }
+        refreshRelations();
         auto& known = decoder_values_[fact];
         known.emplace(0, 0);
         std::vector<std::pair<std::size_t, bool>> pending{{b / 2, false}};
@@ -350,19 +370,32 @@ public:
         return result;
     }
     bool implies(Edge a, Edge b) const {
+        refreshRelations();
         if (auto decoded = decoderImplies(a, b)) return *decoded;
+        // Grow only between queries, so recursion never invalidates slots.
+        if (proofs_.size() < nodes.size() && proofs_.size() < (1u << 16))
+            proofs_.resize(nodes.size() < 256 ? 256 : (1u << 16));
         const std::size_t max_depth = depth(a) + depth(b) + 1;
         // A DAG-aware allowance grows quadratically with actual depth, rather than
         // rejecting the ninth level of an otherwise inexpensive proof.
         std::size_t budget = 4 * (max_depth + 1) * (depth(a) + depth(b) + 2);
-        std::map<std::pair<Edge, Edge>, bool> memo;
+        // Only equality lookups matter. Release temporary entries in bulk
+        // after each query instead of allocating a tree node per edge pair.
+        std::pmr::monotonic_buffer_resource arena;
+        QueryMemo memo(&arena);
         return impliesWithin(a, b, max_depth, budget, memo);
     }
+private:
     bool impliesWithin(Edge a, Edge b, std::size_t remaining_depth, std::size_t& budget,
-                       std::map<std::pair<Edge, Edge>, bool>& memo) const {
+                       QueryMemo& memo) const {
         if (!a || b == 1 || a == b) return true;
         if (a <= 1 || b <= 1) return false;
-        const Node x = nodes[a / 2], y = nodes[b / 2];
+        const auto& x = nodes[a / 2];
+        const auto& y = nodes[b / 2];
+        std::uint64_t hash = a;
+        hashCombine(hash, b);
+        auto& proof = proofs_[hash % proofs_.size()];
+        if (proof.a == a && proof.b == b) return proof.result;
         if (x.input && y.input) {
             if (auto decoded = relations_->decoderValue(x.fact ^ (a & 1), y.fact ^ (b & 1)))
                 return *decoded;
@@ -383,9 +416,13 @@ public:
             if (!x.input && !(a & 1)) result = prove(x.a, b) || prove(x.b, b);
             if (!result && !y.input && (b & 1)) result = prove(a, y.a ^ 1) || prove(a, y.b ^ 1);
         }
+        // A failed search at its budget is inconclusive. A later query
+        // with a larger allowance must still be able to prove this pair.
+        if (budget) proof = {a, b, result};
         memo.emplace(key, result);
         return result;
     }
+public:
     Edge land(Edge a, Edge b, unsigned depth = 0) {
         if (a > b) std::swap(a, b);
         if (!a || a == (b ^ 1)) return 0;

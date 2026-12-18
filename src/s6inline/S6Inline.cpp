@@ -83,13 +83,15 @@ std::string sanitizeName(std::string text) {
     return text;
 }
 
-std::string uniqueSymbolName(const FunctionCFG& fn, const std::string& base) {
-    std::unordered_set<std::string> used;
-    for (const auto& symbol : fn.symbols) used.insert(symbol.name);
-    if (!used.count(base)) return base;
+// Per caller: a nested helper has its own naming scope. Claim a name
+// when it is chosen, including synthetic temporaries for reference indices.
+using UsedNames = std::unordered_set<std::string>;
+
+std::string uniqueSymbolName(UsedNames& used, const std::string& base) {
+    if (used.insert(base).second) return base;
     for (int i = 0;; ++i) {
         std::string candidate = base + std::to_string(i);
-        if (!used.count(candidate)) return candidate;
+        if (used.insert(candidate).second) return candidate;
     }
 }
 
@@ -470,14 +472,14 @@ BasicBlock* appendBlock(FunctionCFG& fn) {
     return out;
 }
 
-SymbolInfo cloneSymbol(FunctionCFG& caller,
+SymbolInfo cloneSymbol(FunctionCFG& caller, UsedNames& used,
                        const FunctionCFG& callee,
                        SymbolId old_symbol,
                        const std::string& site_prefix,
                        bool cloned_param) {
     SymbolInfo info = symbolInfo(callee, old_symbol);
     info.id = static_cast<SymbolId>(caller.symbols.size());
-    info.name = uniqueSymbolName(caller, site_prefix + "_" + sanitizeName(info.name) + "_");
+    info.name = uniqueSymbolName(used, site_prefix + "_" + sanitizeName(info.name) + "_");
     info.declaring_scope = -1;
     info.source_valid_scope_ids.clear();
     info.is_param = false;
@@ -519,7 +521,7 @@ public:
         InlinedCFGProgram out;
         out.struct_fields = input_.struct_fields;
         out.struct_constructors = input_.struct_constructors;
-        out.top = convertFunction(top);
+        out.top = convertFunction(std::move(top));
         verifyInlinedFunction(out.top);
         return out;
     }
@@ -637,29 +639,29 @@ private:
         return inserted.first->second;
     }
 
-    bool inlineFunction(FunctionCFG& fn, int depth) {
-        bool changed = false;
-        for (;;) {
-            bool inlined_one = false;
-            for (std::size_t bi = 0; bi < fn.blocks.size() && !inlined_one; ++bi) {
-                auto& block = *fn.blocks[bi];
-                for (std::size_t si = 0; si < block.stmts.size(); ++si) {
-                    const auto& cfg_stmt = block.stmts[si];
-                    if (!cfg_stmt.stmt || cfg_stmt.stmt->kind != S3StmtKind::Call) continue;
-                    ResolvedCallee resolved = resolve(*cfg_stmt.stmt);
-                    const FunctionCFG& callee = fullyInlinedCallee(resolved, depth + 1);
-                    inlineSite(fn, block.id, si, callee, *cfg_stmt.stmt);
-                    changed = true;
-                    inlined_one = true;
-                    break;
-                }
+    void inlineFunction(FunctionCFG& fn, int depth) {
+        UsedNames used;
+        for (const auto& symbol : fn.symbols) used.insert(symbol.name);
+        const auto original_blocks = fn.blocks.size();
+        // Splitting a call leaves a call-free prefix. Its continuation is
+        // appended, so a forward scan also visits every subsequent call in
+        // the original expansion order. Edges are only needed after the scan.
+        for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            auto& block = *fn.blocks[bi];
+            for (std::size_t si = 0; si < block.stmts.size(); ++si) {
+                const auto& stmt = block.stmts[si].stmt;
+                if (!stmt || stmt->kind != S3StmtKind::Call) continue;
+                auto call = stmt; // keep alive across removal from the block
+                ResolvedCallee resolved = resolve(*call);
+                const FunctionCFG& callee = fullyInlinedCallee(resolved, depth + 1);
+                inlineSite(fn, used, block.id, si, callee, *call);
+                break;
             }
-            if (!inlined_one) break;
         }
-        return changed;
+        if (fn.blocks.size() != original_blocks) rebuildEdges(fn);
     }
 
-    void inlineSite(FunctionCFG& caller,
+    void inlineSite(FunctionCFG& caller, UsedNames& used,
                     BlockId call_block_id,
                     std::size_t stmt_index,
                     const FunctionCFG& callee,
@@ -684,11 +686,11 @@ private:
         SymbolMap symbol_map;
         std::string site_prefix = "__s6_" + sanitizeName(callee.name) + "_" +
                                   std::to_string(call_site_counter_++);
-        bindParams(caller, callee, call_stmt, site_prefix, symbol_map, *binding);
+        bindParams(caller, used, callee, call_stmt, site_prefix, symbol_map, *binding);
 
         for (const auto& symbol : callee.symbols) {
             if (symbol_map.count(symbol.id)) continue;
-            SymbolInfo cloned = cloneSymbol(caller, callee, symbol.id, site_prefix, false);
+            SymbolInfo cloned = cloneSymbol(caller, used, callee, symbol.id, site_prefix, false);
             symbol_map[symbol.id] = SymbolBinding{SymbolBinding::Kind::FreshSymbol,
                                                   cloned.id, {}};
         }
@@ -742,7 +744,6 @@ private:
 
         setJump(*binding, block_map.at(callee.entry));
         setJump(call_block, binding->id);
-        rebuildEdges(caller);
 
         InlineSummary summary;
         summary.caller = caller.name;
@@ -756,7 +757,7 @@ private:
         }
     }
 
-    void bindParams(FunctionCFG& caller,
+    void bindParams(FunctionCFG& caller, UsedNames& used,
                     const FunctionCFG& callee,
                     const S3Stmt& call_stmt,
                     const std::string& site_prefix,
@@ -787,7 +788,7 @@ private:
                     if (!access.index || access.index->kind == OperandKind::Literal) continue;
                     SymbolInfo index;
                     index.id = static_cast<SymbolId>(caller.symbols.size());
-                    index.name = uniqueSymbolName(caller, site_prefix + "_ref_index_");
+                    index.name = uniqueSymbolName(used, site_prefix + "_ref_index_");
                     index.type = access.index->type;
                     index.debug_loc = call_stmt.debug_loc;
                     index.is_temp = true;
@@ -806,7 +807,7 @@ private:
                 fail("Pointer/RValueRef parameter reached S6 inline: " + param.name,
                      call_stmt.debug_loc);
             }
-            SymbolInfo cloned = cloneSymbol(caller, callee, *param_symbol, site_prefix, true);
+            SymbolInfo cloned = cloneSymbol(caller, used, callee, *param_symbol, site_prefix, true);
             symbol_map[*param_symbol] = SymbolBinding{SymbolBinding::Kind::FreshSymbol,
                                                       cloned.id, {}};
             binding.stmts.push_back(CFGStmt{CFGStmtKind::Decl, makeDecl(cloned)});
@@ -953,23 +954,24 @@ private:
         }
     }
 
-    InlinedFunction convertFunction(const FunctionCFG& fn) const {
+    InlinedFunction convertFunction(FunctionCFG&& fn) const {
         InlinedFunction out;
-        out.name = fn.name;
-        out.return_type = fn.return_type;
-        out.params = fn.params;
-        out.symbols = fn.symbols;
+        out.name = std::move(fn.name);
+        out.return_type = std::move(fn.return_type);
+        out.params = std::move(fn.params);
+        out.symbols = std::move(fn.symbols);
         out.entry = fn.entry;
         out.exit = fn.exit;
-        out.return_slot = fn.return_slot;
+        out.return_slot = std::move(fn.return_slot);
         out.return_slot_symbol = fn.return_slot_symbol;
-        for (const auto& block : fn.blocks) {
+        out.blocks.reserve(fn.blocks.size());
+        for (auto& block : fn.blocks) {
             auto converted = std::make_unique<InlinedBasicBlock>();
             converted->id = block->id;
-            converted->stmts = block->stmts;
-            converted->terminator = block->terminator;
-            converted->successors = block->successors;
-            converted->predecessors = block->predecessors;
+            converted->stmts = std::move(block->stmts);
+            converted->terminator = std::move(block->terminator);
+            converted->successors = std::move(block->successors);
+            converted->predecessors = std::move(block->predecessors);
             out.blocks.push_back(std::move(converted));
         }
         return out;

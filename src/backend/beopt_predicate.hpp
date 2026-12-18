@@ -2,6 +2,7 @@
 
 #include "backend/beir.hpp"
 #include "backend/beopt_width.hpp"
+#include "logic/CnfSolver.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -330,102 +331,10 @@ class PredicateRelations {
         return formula;
     }
     class SatSolver {
-        std::vector<std::vector<int>> clauses_;
-        std::vector<std::vector<std::size_t>> occurrences_;
-        std::vector<int> unit_literals_;
-        std::vector<int8_t> assigned_;
-        std::vector<int> trail_;
-        std::size_t propagation_cursor_ = 0;
+        logic::CnfSolver solver_;
         std::unordered_map<int, int> formula_var_;
-        int atom_base_ = 0;
         bool limit_exceeded_ = false;
         std::size_t search_limit_;
-
-        void clause(std::initializer_list<int> literals) {
-            clauses_.emplace_back(literals);
-            if (literals.size() == 1) unit_literals_.push_back(*literals.begin());
-            const std::size_t clause_id = clauses_.size() - 1;
-            for (int literal : literals)
-                occurrences_[static_cast<std::size_t>(literal > 0 ? literal : -literal)]
-                    .push_back(clause_id);
-        }
-        bool assign(int literal) {
-            const auto variable = static_cast<std::size_t>(literal > 0 ? literal : -literal);
-            const int8_t value = literal > 0 ? 1 : 0;
-            if (assigned_[variable] != -1) return assigned_[variable] == value;
-            assigned_[variable] = value;
-            trail_.push_back(literal);
-            return true;
-        }
-        void undo(std::size_t mark) {
-            while (trail_.size() > mark) {
-                const int literal = trail_.back();
-                assigned_[static_cast<std::size_t>(literal > 0 ? literal : -literal)] = -1;
-                trail_.pop_back();
-            }
-            propagation_cursor_ = mark;
-        }
-        bool propagate() {
-            while (propagation_cursor_ < trail_.size()) {
-                const int assigned_literal = trail_[propagation_cursor_++];
-                const auto variable = static_cast<std::size_t>(assigned_literal > 0
-                                                                    ? assigned_literal : -assigned_literal);
-                for (std::size_t clause_id : occurrences_[variable]) {
-                    const auto& clause = clauses_[clause_id];
-                    bool satisfied = false;
-                    int unassigned = 0;
-                    int last = 0;
-                    for (int literal : clause) {
-                        const int8_t value = assigned_[static_cast<std::size_t>(literal > 0 ? literal : -literal)];
-                        if (value == -1) { ++unassigned; last = literal; }
-                        else if ((value == 1) == (literal > 0)) { satisfied = true; break; }
-                    }
-                    if (satisfied) continue;
-                    if (!unassigned) return false;
-                    if (unassigned == 1) {
-                        if (!assign(last)) return false;
-                    }
-                }
-            }
-            return true;
-        }
-        std::optional<bool> search(std::size_t& remaining_nodes) {
-            if (!remaining_nodes) return std::nullopt;
-            --remaining_nodes;
-            if (!propagate()) return false;
-            int choice = 0;
-            std::size_t shortest = static_cast<std::size_t>(-1);
-            for (const auto& clause : clauses_) {
-                bool satisfied = false;
-                std::size_t remaining = 0;
-                int candidate = 0;
-                for (int literal : clause) {
-                    const int variable = literal > 0 ? literal : -literal;
-                    const int8_t value = assigned_[static_cast<std::size_t>(variable)];
-                    if (value == -1) {
-                        ++remaining;
-                        if (!candidate || variable > atom_base_) candidate = variable;
-                    } else if ((value == 1) == (literal > 0)) {
-                        satisfied = true;
-                        break;
-                    }
-                }
-                if (!satisfied && remaining < shortest) {
-                    shortest = remaining;
-                    choice = candidate;
-                }
-            }
-            if (!choice) return true;
-            const std::size_t mark = trail_.size();
-            for (int literal : {choice, -choice}) {
-                if (assign(literal)) {
-                    auto result = search(remaining_nodes);
-                    if (!result || *result) return result;
-                }
-                undo(mark);
-            }
-            return false;
-        }
     public:
         SatSolver(const std::vector<Formula>& formulas, const std::vector<Atom>& atoms,
                   const std::vector<std::pair<int, bool>>& facts, int goal,
@@ -451,7 +360,7 @@ class PredicateRelations {
             formula_var_.reserve(selected.size());
             for (std::size_t i = 0; i < selected.size(); ++i)
                 formula_var_.emplace(selected[i], static_cast<int>(i + 1));
-            atom_base_ = static_cast<int>(selected.size());
+            const int atom_base = static_cast<int>(selected.size());
             std::vector<std::size_t> selected_atoms;
             for (int id : selected) {
                 const Formula& f = formulas[static_cast<std::size_t>(id)];
@@ -467,40 +376,28 @@ class PredicateRelations {
             std::unordered_map<std::size_t, int> atom_var;
             atom_var.reserve(selected_atoms.size());
             for (std::size_t i = 0; i < selected_atoms.size(); ++i)
-                atom_var.emplace(selected_atoms[i], atom_base_ + static_cast<int>(i) + 1);
-            assigned_.assign(selected.size() + selected_atoms.size() + 1, -1);
-            occurrences_.resize(assigned_.size());
+                atom_var.emplace(selected_atoms[i], atom_base + static_cast<int>(i) + 1);
+            solver_ = logic::CnfSolver(selected.size() + selected_atoms.size(), atom_base);
             for (int id : selected) {
                 const int variable = formula_var_.at(id);
                 const Formula& f = formulas[static_cast<std::size_t>(id)];
                 switch (f.kind) {
-                case 0: clause({f.a ? variable : -variable}); break;
+                case 0: solver_.clause({f.a ? variable : -variable}); break;
                 case 1: {
                     const int atom = atom_var.at(static_cast<std::size_t>(f.a));
-                    clause({-variable, atom});
-                    clause({variable, -atom});
+                    solver_.clause({-variable, atom});
+                    solver_.clause({variable, -atom});
                     break;
                 }
-                case 2: {
-                    const int child = formula_var_.at(f.a);
-                    clause({-variable, -child});
-                    clause({variable, child});
+                case 2:
+                    solver_.logicalNot(variable, formula_var_.at(f.a));
                     break;
-                }
-                case 3: {
-                    const int left = formula_var_.at(f.a), right = formula_var_.at(f.b);
-                    clause({-variable, left});
-                    clause({-variable, right});
-                    clause({variable, -left, -right});
+                case 3:
+                    solver_.logicalAnd(variable, formula_var_.at(f.a), formula_var_.at(f.b));
                     break;
-                }
-                default: {
-                    const int left = formula_var_.at(f.a), right = formula_var_.at(f.b);
-                    clause({variable, -left});
-                    clause({variable, -right});
-                    clause({-variable, left, right});
+                default:
+                    solver_.logicalOr(variable, formula_var_.at(f.a), formula_var_.at(f.b));
                     break;
-                }
                 }
             }
             for (std::size_t i = 0; i < selected_atoms.size(); ++i) {
@@ -511,26 +408,19 @@ class PredicateRelations {
                     if (previous.selector &&
                         sameOperand(*current.selector, *previous.selector) &&
                         !sameConstant(current.literal->constant, previous.literal->constant))
-                        clause({-atom_var.at(selected_atoms[i]), -atom_var.at(selected_atoms[j])});
+                        solver_.clause({-atom_var.at(selected_atoms[i]), -atom_var.at(selected_atoms[j])});
                 }
             }
         }
         std::optional<bool> satisfiable(const std::vector<std::pair<int, bool>>& facts,
                                         int goal, bool goal_value) {
             if (limit_exceeded_) return std::nullopt;
-            for (int literal : unit_literals_)
-                if (!assign(literal)) { undo(0); return false; }
+            std::vector<int> assumptions;
+            assumptions.reserve(facts.size() + 1);
             for (const auto& fact : facts)
-                if (!assign(fact.second ? formula_var_.at(fact.first) : -formula_var_.at(fact.first))) {
-                    undo(0); return false;
-                }
-            if (!assign(goal_value ? formula_var_.at(goal) : -formula_var_.at(goal))) {
-                undo(0); return false;
-            }
-            auto remaining_nodes = search_limit_;
-            const auto result = search(remaining_nodes);
-            undo(0);
-            return result;
+                assumptions.push_back(fact.second ? formula_var_.at(fact.first) : -formula_var_.at(fact.first));
+            assumptions.push_back(goal_value ? formula_var_.at(goal) : -formula_var_.at(goal));
+            return solver_.satisfiable(assumptions, search_limit_);
         }
     };
     void resetQuery() {
@@ -1361,17 +1251,31 @@ inline bool sinkPredicates(MutableProgram& graph,
                     always_true &= boundary.when_true;
                     always_false &= !boundary.when_true;
                 } else {
-                    auto query = [&](bool truth) {
+                    // Share the reachable CNF when testing both polarities.
+                    // Charge both proofs just as for two separate queries.
+                    if (always_true && always_false &&
+                        (!partial || (limits.max_partial_proofs_per_candidate - partial_proofs >= 2 &&
+                                      limits.max_total_partial_proofs - total_partial_proofs >= 2))) {
                         if (partial) {
-                            if (partial_proofs >= limits.max_partial_proofs_per_candidate ||
-                                total_partial_proofs >= limits.max_total_partial_proofs) return false;
-                            ++partial_proofs; ++total_partial_proofs;
+                            partial_proofs += 2;
+                            total_partial_proofs += 2;
                         }
-                        return relations->impliesDetailed(context, {guard, truth}) ==
-                               predicate_detail::ProofOutcome::Proven;
-                    };
-                    if (always_true) always_true = query(true);
-                    if (always_false) always_false = query(false);
+                        const auto [yes, no] = relations->classifyDetailed(context, guard);
+                        always_true = yes == predicate_detail::ProofOutcome::Proven;
+                        always_false = no == predicate_detail::ProofOutcome::Proven;
+                    } else {
+                        auto query = [&](bool truth) {
+                            if (partial) {
+                                if (partial_proofs >= limits.max_partial_proofs_per_candidate ||
+                                    total_partial_proofs >= limits.max_total_partial_proofs) return false;
+                                ++partial_proofs; ++total_partial_proofs;
+                            }
+                            return relations->impliesDetailed(context, {guard, truth}) ==
+                                   predicate_detail::ProofOutcome::Proven;
+                        };
+                        if (always_true) always_true = query(true);
+                        if (always_false) always_false = query(false);
+                    }
                 }
                 if (!always_true && !always_false) return {};
             }

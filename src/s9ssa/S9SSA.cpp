@@ -428,8 +428,7 @@ DebugLoc firstUseLocReachableFrom(const S8NormCFG& fn,
 }
 
 struct Liveness {
-    std::vector<std::set<SymbolId>> live_in;
-    std::vector<std::set<SymbolId>> live_out;
+    std::vector<std::vector<SymbolId>> live_in;
 };
 
 bool isFinalPort(const S8Port& port) {
@@ -438,51 +437,26 @@ bool isFinalPort(const S8Port& port) {
 }
 
 Liveness computeLiveness(const S8NormCFG& fn, const CFGInfo& cfg) {
-    const int n = static_cast<int>(fn.blocks.size());
-    std::vector<std::set<SymbolId>> uses(static_cast<std::size_t>(n));
-    std::vector<std::set<SymbolId>> defs(static_cast<std::size_t>(n));
-    for (BlockId b : cfg.topo) {
-        const auto& block = fn.blocks[static_cast<std::size_t>(b)];
-        for (const auto& stmt : block.stmts) {
-            collectStmtUsesDefs(stmt, uses[static_cast<std::size_t>(b)],
-                                defs[static_cast<std::size_t>(b)]);
-        }
-        collectTermUses(block.terminator, defs[static_cast<std::size_t>(b)],
-                        uses[static_cast<std::size_t>(b)]);
-    }
-
     Liveness live;
-    live.live_in.resize(static_cast<std::size_t>(n));
-    live.live_out.resize(static_cast<std::size_t>(n));
-
-    std::set<SymbolId> final_symbols;
-    for (const auto& port : fn.ports) {
-        if (isFinalPort(port)) final_symbols.insert(port.symbol);
-    }
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (auto it = cfg.topo.rbegin(); it != cfg.topo.rend(); ++it) {
-            BlockId b = *it;
-            auto new_out = b == cfg.effective_exit ? final_symbols : std::set<SymbolId>{};
-            for (BlockId succ : cfg.succs[static_cast<std::size_t>(b)]) {
-                if (!cfg.reachable[static_cast<std::size_t>(succ)]) continue;
-                new_out.insert(live.live_in[static_cast<std::size_t>(succ)].begin(),
-                               live.live_in[static_cast<std::size_t>(succ)].end());
-            }
-
-            auto new_in = uses[static_cast<std::size_t>(b)];
-            for (SymbolId symbol : new_out) {
-                if (!defs[static_cast<std::size_t>(b)].count(symbol)) new_in.insert(symbol);
-            }
-            if (new_out != live.live_out[static_cast<std::size_t>(b)] ||
-                new_in != live.live_in[static_cast<std::size_t>(b)]) {
-                live.live_out[static_cast<std::size_t>(b)] = std::move(new_out);
-                live.live_in[static_cast<std::size_t>(b)] = std::move(new_in);
-                changed = true;
-            }
+    live.live_in.resize(fn.blocks.size());
+    // analyzeCFG rejects cycles. Each successor is final on the first
+    // reverse topological visit. Keep only sorted live-ins for phi order.
+    for (auto it = cfg.topo.rbegin(); it != cfg.topo.rend(); ++it) {
+        const BlockId id = *it;
+        const auto& block = fn.blocks[id];
+        std::set<SymbolId> uses, defs;
+        for (const auto& stmt : block.stmts) collectStmtUsesDefs(stmt, uses, defs);
+        collectTermUses(block.terminator, defs, uses);
+        auto inherit = [&](SymbolId symbol) {
+            if (!defs.count(symbol)) uses.insert(symbol);
+        };
+        if (id == cfg.effective_exit) {
+            for (const auto& port : fn.ports)
+                if (isFinalPort(port)) inherit(port.symbol);
         }
+        for (BlockId succ : cfg.succs[id])
+            for (SymbolId symbol : live.live_in[succ]) inherit(symbol);
+        live.live_in[id].assign(uses.begin(), uses.end());
     }
     return live;
 }
@@ -824,7 +798,6 @@ Env mergePredecessorEnvs(Context& ctx,
     if (preds.empty()) {
         fail("Reachable non-entry block has no predecessors", {}, "bb" + std::to_string(block.id));
     }
-    if (preds.size() == 1) return env_out[static_cast<std::size_t>(preds.front())];
 
     Env env(ctx.output.base_symbols.size());
     const auto& live_in = live.live_in[static_cast<std::size_t>(block.id)];
@@ -874,7 +847,6 @@ Env mergePredecessorEnvs(Context& ctx,
 S9SSACFG buildFunction(const S8NormCFG& fn,
                        const SSAOptions& options,
                        SSASummary& summary) {
-    verifyNormProgram(S8NormProgram{fn});
     CFGInfo cfg = analyzeCFG(fn);
     Liveness live = computeLiveness(fn, cfg);
 
@@ -931,10 +903,26 @@ S9SSACFG buildFunction(const S8NormCFG& fn,
         ctx.output.blocks[static_cast<std::size_t>(block.id)] = std::move(out);
     }
 
+    // A dense environment is needed only until the last reachable consumer
+    // has read it. Retain the effective exit for the final port lookup.
     std::vector<Env> env_out(fn.blocks.size());
+    std::vector<std::size_t> remaining(fn.blocks.size());
+    for (BlockId id : cfg.topo) remaining[id] = cfg.succs[id].size();
+    ++remaining[cfg.effective_exit];
     for (BlockId block_id : cfg.topo) {
         S9BasicBlock& out_block = ctx.output.blocks[static_cast<std::size_t>(block_id)];
-        Env env = mergePredecessorEnvs(ctx, cfg, live, env_out, out_block);
+        const auto& preds = cfg.preds[block_id];
+        Env env;
+        if (block_id != fn.entry && preds.size() == 1) {
+            const auto pred = preds.front();
+            if (remaining[pred] == 1) env = std::move(env_out[pred]);
+            else env = env_out[pred];
+        } else {
+            env = mergePredecessorEnvs(ctx, cfg, live, env_out, out_block);
+        }
+        for (BlockId pred : preds) {
+            if (cfg.reachable[pred] && --remaining[pred] == 0) Env{}.swap(env_out[pred]);
+        }
         const auto& block = fn.blocks[static_cast<std::size_t>(block_id)];
         for (const auto& stmt : block.stmts) rewriteStmt(ctx, stmt, env, out_block);
         out_block.terminator = rewriteTerminator(ctx, block.terminator, env, block_id);
@@ -1205,6 +1193,7 @@ SSAResult buildSSA(const S8NormProgram& program,
         SSAResult result;
         SSASummary summary;
         S9SSAProgram out;
+        verifyNormProgram(program);
         out.top = buildFunction(program.top, options, summary);
         verifySSAProgram(out);
         result.summaries.push_back(summary);

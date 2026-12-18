@@ -1,4 +1,5 @@
 #include "s10predicate/S10Predicate.h"
+#include "logic/CnfSolver.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -721,7 +722,6 @@ bool isOutputPort(const S10Port& port) {
 S10PredicateProgram lowerFunction(const S9SSACFG& fn,
                                   const PredicateOptions& options,
                                   PredicateSummary& summary) {
-    verifySSAProgram(S9SSAProgram{fn});
     CFGInfo cfg = analyzeCFG(fn);
 
     Context ctx;
@@ -962,6 +962,25 @@ public:
         if (rhs->kind == BoolExpr::Kind::Const) return rhs->const_value ? rhs : lhs;
         canonicalize(lhs, rhs);
         if (lhs == rhs) return lhs;
+        // A join of (g && c) and (g && !c) covers g. With an early
+        // exit, one arm may already be joined with the exit edge. Fold
+        // that pair too, without flattening or distributing the guard DAG.
+        if (complements(lhs, rhs)) return constant(true);
+        // Two earlier exits can put one arm in each nested OR. Inspect
+        // at most four terms and keep the other exit paths in the join.
+        const bool left_join = lhs->kind == BoolExpr::Kind::Or;
+        const bool right_join = rhs->kind == BoolExpr::Kind::Or;
+        const BoolExprPtr left[] = {left_join ? lhs->lhs : lhs, left_join ? lhs->rhs : nullptr};
+        const BoolExprPtr right[] = {right_join ? rhs->lhs : rhs, right_join ? rhs->rhs : nullptr};
+        for (int i = 0; i < (left_join ? 2 : 1); ++i) {
+            for (int j = 0; j < (right_join ? 2 : 1); ++j) {
+                if (auto merged = mergeBranches(left[i], right[j])) {
+                    if (left_join) merged = logicalOr(merged, left[1 - i]);
+                    if (right_join) merged = logicalOr(merged, right[1 - j]);
+                    return merged;
+                }
+            }
+        }
         const std::size_t lhs_id = lhs->id;
         const std::size_t rhs_id = rhs->id;
         return intern(BoolExprKey{BoolExpr::Kind::Or, false, -1, lhs_id, rhs_id},
@@ -969,6 +988,20 @@ public:
     }
 
 private:
+    static bool complements(const BoolExprPtr& a, const BoolExprPtr& b) {
+        return (a->kind == BoolExpr::Kind::Not && a->lhs == b) ||
+               (b->kind == BoolExpr::Kind::Not && b->lhs == a);
+    }
+
+    static BoolExprPtr mergeBranches(const BoolExprPtr& a, const BoolExprPtr& b) {
+        if (a->kind != BoolExpr::Kind::And || b->kind != BoolExpr::Kind::And) return {};
+        if (a->lhs == b->lhs && complements(a->rhs, b->rhs)) return a->lhs;
+        if (a->rhs == b->rhs && complements(a->lhs, b->lhs)) return a->rhs;
+        if (a->lhs == b->rhs && complements(a->rhs, b->lhs)) return a->lhs;
+        if (a->rhs == b->lhs && complements(a->lhs, b->rhs)) return a->rhs;
+        return {};
+    }
+
     static void canonicalize(BoolExprPtr& lhs, BoolExprPtr& rhs) {
         // And/Or are commutative.  A stable operand order makes their
         // structural key independent of the construction order.
@@ -1111,6 +1144,15 @@ struct BoolBDDManager {
     std::unordered_map<int, int> not_cache;
     std::unordered_map<BoolExprPtr, int> expr_cache;
 
+    // Unrolled early exits can group correlated atoms far apart in SSA
+    // order. Both the ordered BDD and its apply table can then be exponential.
+    // The unique and complement tables are each bounded by the node count.
+    struct BudgetExceeded {};
+    void checkBudget() const {
+        constexpr std::size_t max_entries = 1u << 19;
+        if (nodes.size() + apply_cache.size() >= max_entries) throw BudgetExceeded{};
+    }
+
     BoolBDDManager() {
         nodes.push_back(BDDNode{-1, 0, 0});
         nodes.push_back(BDDNode{-1, 1, 1});
@@ -1125,6 +1167,7 @@ struct BoolBDDManager {
         BDDNodeKey key{var, low, high};
         auto it = unique_nodes.find(key);
         if (it != unique_nodes.end()) return it->second;
+        checkBudget();
         int id = static_cast<int>(nodes.size());
         nodes.push_back(BDDNode{var, low, high});
         unique_nodes.emplace(key, id);
@@ -1180,6 +1223,7 @@ struct BoolBDDManager {
         int low = apply(op, branch(lhs, false), branch(rhs, false));
         int high = apply(op, branch(lhs, true), branch(rhs, true));
         int out = makeNode(var, low, high);
+        checkBudget();
         apply_cache.emplace(key, out);
         return out;
     }
@@ -1213,6 +1257,48 @@ struct BoolBDDManager {
     }
 };
 
+// Encode just this query's reachable DAG. Hash-consing gives each atom
+// a single variable even when both guards reference it. Tseitin equivalences
+// keep the encoding linear and preserve both polarities of shared nodes.
+bool impliesBySat(const BoolExprPtr& premise, const BoolExprPtr& conclusion) {
+    std::unordered_map<const BoolExpr*, int> vars;
+    std::vector<const BoolExpr*> nodes;
+    auto add = [&](const BoolExpr* expr) {
+        if (expr && vars.emplace(expr, static_cast<int>(nodes.size() + 1)).second)
+            nodes.push_back(expr);
+    };
+    add(premise.get());
+    add(conclusion.get());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const auto* expr = nodes[i];
+        add(expr->lhs.get());
+        add(expr->rhs.get());
+    }
+
+    logic::CnfSolver solver(nodes.size());
+    for (const auto* expr : nodes) {
+        const int out = vars.at(expr);
+        switch (expr->kind) {
+        case BoolExpr::Kind::Const:
+            solver.clause({expr->const_value ? out : -out});
+            break;
+        case BoolExpr::Kind::Atom:
+            break;
+        case BoolExpr::Kind::Not:
+            solver.logicalNot(out, vars.at(expr->lhs.get()));
+            break;
+        case BoolExpr::Kind::And:
+            solver.logicalAnd(out, vars.at(expr->lhs.get()), vars.at(expr->rhs.get()));
+            break;
+        case BoolExpr::Kind::Or:
+            solver.logicalOr(out, vars.at(expr->lhs.get()), vars.at(expr->rhs.get()));
+            break;
+        }
+    }
+    // Verification is mandatory. Only UNSAT proves that every read is covered.
+    return !solver.satisfiable({vars.at(premise.get()), -vars.at(conclusion.get())}).value();
+}
+
 struct ImplyKey {
     BoolExprPtr premise;
     BoolExprPtr conclusion;
@@ -1235,7 +1321,7 @@ struct ReadonlyContext {
     mutable BoolExprFactory bool_expr_factory;
     mutable std::unordered_map<S10ValueId, BoolExprPtr> bool_expr_cache;
     mutable BoolExprEqualCache bool_expr_equal_cache;
-    mutable BoolBDDManager bdd;
+    mutable std::optional<BoolBDDManager> bdd{std::in_place};
     mutable std::unordered_map<ImplyKey, bool, ImplyKeyHash> implies_cache;
 };
 
@@ -1325,12 +1411,19 @@ bool implies(const ReadonlyContext& ctx,
          !premise->const_value)) {
         result = true;
     } else {
-        int premise_node = ctx.bdd.build(premise);
-        int conclusion_node = ctx.bdd.build(conclusion);
-        int counterexample = ctx.bdd.apply(BoolBDDManager::ApplyOp::And,
-                                           premise_node,
-                                           ctx.bdd.negate(conclusion_node));
-        result = counterexample == 0;
+        if (ctx.bdd) {
+            try {
+                auto& bdd = *ctx.bdd;
+                const int lhs = bdd.build(premise);
+                const int rhs = bdd.build(conclusion);
+                result = bdd.apply(BoolBDDManager::ApplyOp::And, lhs, bdd.negate(rhs)) == 0;
+            } catch (const BoolBDDManager::BudgetExceeded&) {
+                // Discard partial work once per verification, keeping only
+                // completed implication results. Retry this very query below.
+                ctx.bdd.reset();
+            }
+        }
+        if (!ctx.bdd) result = impliesBySat(premise, conclusion);
     }
     ctx.implies_cache.emplace(key, result);
     return result;
@@ -1627,6 +1720,7 @@ PredicateResult lowerPredicates(const S9SSAProgram& program,
     try {
         PredicateResult result;
         PredicateSummary summary;
+        verifySSAProgram(program);
         S10PredicateProgram out = lowerFunction(program.top, options, summary);
         verifyPredicateProgram(out);
         result.summaries.push_back(summary);

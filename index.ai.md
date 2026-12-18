@@ -29,6 +29,7 @@
 
 ### `src/pipelinev2/PipelineV2.cpp`
 - 串接完整 V2 pipeline。
+- 每个前端阶段成功后更新错误诊断回调，再释放已不需要的上游 IR。BEIR 优化期间保留 S11 原始程序，用于优化失败时的调试输出。
 - 在 S0 至 S11 每个 frontend 阶段开始前触发可选进度回调，并转发 BEIR optimizer 的实际轮次。
 - 在 S7 后可提前输出端口 metadata。
 - 在 S11 后调用 BEIR optimizer，再输出 BEIR 文本或 SystemVerilog。
@@ -176,6 +177,7 @@
 
 ### `src/s6inline/S6Inline.cpp`
 - 在 CFG 层 clone callee CFG、绑定参数、重命名局部、连接 return blocks 到 caller continuation。
+- 每个调用者单独维护已用符号名。单次正向遍历同时处理新追加的续接块，内联完成后统一重建前驱和后继。`testv2/s6inline_test.cpp` 覆盖连续调用、名称冲突和控制流边。
 - 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。绑定数组元素引用时保存调用点的下标，只重映射被调用函数内部的下标。
 - 参数重新绑定时为赋值、构造和扩宽 cast 保留源操作数的有符号视图。等宽和窄化 cast 继续按位复制或截断。
 - `ConstRef` 的 lvalue 实参直接绑定为 caller lvalue alias；全局输入端口提升出的只读聚合参数不会在每个 helper 调用点复制并于 S7 重复展平。rvalue const-ref 仍创建独立存储。
@@ -215,6 +217,7 @@
 
 ### `src/s9ssa/S9SSA.cpp`
 - 对 S8 scalar CFG 做 SSA conversion。
+- 利用已验证无环的 CFG，在逆拓扑序中一次计算有序的块入口活跃符号。按剩余后继数回收或移交 SSA 环境，并保留出口环境供端口取值。`testv2/s9ssa_test.cpp` 覆盖共享 switch 目标、不可达前驱和跨块合流。
 - 插入/表示 phi 或等价 merge，拆分 lookup write 到逐元素 mux/guarded value。
 
 ## S10 Predicate
@@ -226,6 +229,12 @@
 - 将 SSA control/data merge lowering 为 predicate/value dependencies。用所在块的执行条件保护 switch 比较和默认分支。
 - 内部包含只读 verify/simplify 子阶段，检查 S10 输出结构一致性。
 - 只读校验中的布尔表达式通过稳定节点 ID 规范化 `And/Or`、hash-consing 复用节点；结构等价比较缓存节点对，蕴含缓存先于结构比较和 BDD 查询，以避免深层共享 guard DAG 的指数重复遍历。
+- 对提前退出后的控制流汇合，校验器在共享布尔表达式中合并互补的分支，保留其他退出路径。BDD 节点和 apply 缓存合计最多 524,288 项。达到上限后释放该次校验的 BDD，对当前和后续未命中的查询调用 `impliesBySat`。仅编码两个 guard 可达的子图，只有 `使用条件 && !定义条件` 不可满足时才通过。该过程只读，不改变生成的谓词图。
+
+### `src/logic/CnfSolver.hpp`
+- 单元传播只访问刚被赋为假的文字所属子句，决策时跳过当前路径上之前已满足的子句前缀，回溯时恢复扫描位置。无预算限制的校验先试探各变量的正反取值，只将可推出矛盾的取值排除。
+- S10 和 BEIR 谓词优化共用的 CNF 编码与 DPLL 求解器，支持单元传播、显式栈回溯和多次假设查询。S10 使用完整搜索。BEIR 优化保留搜索节点预算，超限返回未知。
+- `testv2/cnf_solver_test.cpp` 穷举三变量子句集合及部分赋值，检查预算、回溯和多次查询。`testv2/s10predicate_test.cpp` 检查按字段分组的 18 槽提前退出条件能否覆盖读取。`testv2/fixtures/coverage/rob_early_exit.logic.cpp` 对 16 槽 ROB 的提前退出扫描做 C++ 与 RTL 差分测试。
 
 ## S11 BEIR
 
@@ -260,6 +269,8 @@
 - 代数化简；支持 Ite 的常量条件和等值分支折叠；Case 会删除恒假分支、在恒真分支处截断后续分支，并折叠全部结果相同的选择。
 
 ### `src/backend/beopt_boolean.hpp`
+- 单次蕴含查询的边对记录使用局部哈希表，查询结束时通过 `std::pmr::monotonic_buffer_resource` 批量释放。
+- 同一 DAG 在查询间按有向边对复用已完成的蕴含检查，最多缓存 65,536 项。输入关系变更会使缓存失效，搜索预算耗尽的查询不会写入共享缓存。`testv2/beopt_boolean_test.cpp` 验证重复查询、补边和关系更新。
 - 输入关系证明后保存内存快照；AIG 优化完成、真值表之前单独拓扑重建一轮，按稳定输入标识重传播蕴含/互斥关系并化简，不重复证明。
 - Boolean DAG 构建后证明输入之间的互斥、蕴含、等价/互补关系：先用比较运算符规则证明常量 Eq/Ne 等关系，一般输入对不设对数上限，按三级驱动锥公共信号索引筛选，并使用叶子比较约束的局部布尔枚举证明；支持共享操作数的六种比较、交换操作数及无符号常量阈值关系。关系随重建共享，用于 AND/OR 常量化、冗余条件删除及等价输入合并；未知结果不改写。
 - 局部代数扫描后、真值表前执行最多 3 轮 AIG 重建和平衡：AND/补边统一表示常量、反相及 OR；拓扑重建传播常量和合并相同表达式。仅展开单扇出、非输出边界区域（深度最多 8、叶子最多 64），按到达深度优先合并，仅接受严格降深的平衡改写。
@@ -278,6 +289,7 @@
 - dead code elimination。
 
 ### `src/backend/beopt_predicate.hpp`
+- 同一边界需要验证两个极性且预算充足时，共用一次可达公式提取与 CNF 编码，保留两个方向独立的搜索预算。
 - predicate/guard 相关 BEIR 优化。
 - `PredicateRelations::implies/isExclusive` 对调用者统一返回 Proven/Unknown；详细查询另区分 Proven、Counterexample 和 ResourceLimit。SAT/DPLL 证明按单次查询可达的公式数、原子数以及每个极性的搜索节点数限制资源，超限只使该查询返回 Unknown，不停止后续节点或更小子树的证明。
 - 下沉从候选 Ite 沿消费者遍历至首个 Ite 数据臂，逐使用位置收集启用条件，要求全部条件蕴含候选 guard 的同一极性。直接输出、条件端口、Case/Call 边界保守放弃；候选及消费者边遍历预算在分析期间生效，超限不授权改写。按驱动图逆拓扑顺序处理 Ite，成功后立即提交 Assign、更新 use 边并清空证明缓存，使上游候选能穿过已消除的下游选择；不再调用全路径 demand-context/support 分析。

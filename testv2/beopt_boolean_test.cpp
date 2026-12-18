@@ -188,7 +188,25 @@ static void priorityMuxTruthTable() {
     checkEquivalent(program, graph.program(), 3);
 }
 
+static void repeatedImplicationQueries() {
+    Program program;
+    boolean_detail::Dag dag;
+    auto x = input(program, "x"), y = input(program, "y"), z = input(program, "z");
+    const auto a = dag.input(x), b = dag.input(y), c = dag.input(z);
+    const auto both = dag.land(a, b);
+    CHECK(!dag.implies(both, c));
+    CHECK(!dag.implies(both, c));
+    dag.relations()->imply(dag.relations()->input(x), dag.relations()->input(z));
+    CHECK(dag.implies(both, c));
+    CHECK(dag.implies(both, c));
+    CHECK(!dag.implies(both, c ^ 1));
+    CHECK(!dag.implies(c, both));
+    CHECK(dag.land(both, c) == both);
+    CHECK(dag.land(both, c ^ 1) == 0);
+}
+
 int main() {
+    repeatedImplicationQueries();
     guardedPhi();
     directShortCircuitPhi();
     booleanLaws();
