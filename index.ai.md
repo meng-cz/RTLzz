@@ -7,6 +7,7 @@
 ## Public API
 
 ### `src/rtlzz.hpp`
+- `RtlDebugMode::TextAndStructured` 同时返回报告和结构化位置。`RtlSignalDebugInfo` 的 `origin_locs`、`rtl_port_name`、`rtl_aliases` 分别给出原始位置、SV 端口名和 CIRCT 别名。
 - 公开 API 声明；实现和内部配置转换位于 `src/rtlzz.cpp`，公开头文件仅依赖标准库。
 - 提供 `rtlzz::CompileOptions`、`rtlzz::CompileResult`、强类型 `PipelineOperation` 和 `PipelineReport`。
 - `CompileOptions::port_stages` 按端口名指定从 0 开始的计算级，未指定的输入、输出分别位于首级和末级。
@@ -28,6 +29,7 @@
 - `PipelineConfig::progress_callback` 由嵌入工具提供，用于报告 frontend 当前阶段和 backend 当前优化轮次。
 
 ### `src/pipelinev2/PipelineV2.cpp`
+- 调试模式在 S11 之后、BEOPT 之前保存来源图。RTL 发射后合并 CIRCT 别名，再按模式输出文本或结构化信息。
 - 串接完整 V2 pipeline。
 - 每个前端阶段成功后更新错误诊断回调，再释放已不需要的上游 IR。BEIR 优化期间保留 S11 原始程序，用于优化失败时的调试输出。
 - 在 S0 至 S11 每个 frontend 阶段开始前触发可选进度回调，并转发 BEIR optimizer 的实际轮次。
@@ -48,6 +50,7 @@
 ## Debug Support
 
 ### `src/debug/DebugLoc.h`
+- `inlined_at` 共享嵌套调用链。S6 克隆缓存的子图时追加外层调用点并复用相同栈帧。
 - 定义源位置 `DebugLoc`。
 
 ### `src/debug/RTLZZException.h`
@@ -249,9 +252,14 @@
 ## Backend BEIR And RTL
 
 ### `src/backend/beir.hpp`
+- `MutableProgram::program()` 提供只读视图。原地改写用 `editDriver`，需要追加临时节点时用 `editWithTemps`，完整替换用 `replaceDriver`。回调以返回值报告修改，追加节点后须按 ID 重新获取原图引用。
+- `Program::driverOf`、`sameType`、`identicalOperand` 提供通用查找与结构比较。代数规则中的值等价有单独的判定。
 - 定义 BEIR program、signal、port、operand、operation、mutable program API；`OperationKind::Case` 使用 `[condition, value, ..., default]` 布局并采用首个真条件优先语义。
 
 ### `src/backend/beir.cpp`
+- `topologicalOrder` 按需缓存稳定拓扑序，`ensureValueFacts` 复用该顺序。图改动后下次请求会重算，当前遍历保留原顺序。`liveNodes` 和 `useCounts` 返回快照，后者包含可观察节点的外部引用。`uses` 按需建立反向边，保留重复操作数的槽位，追加和替换驱动时增量维护。
+- `appendTemp` 通过名称索引避免冲突。`driverChanged` 同步类型和调试信息，触发分析失效。`mergeDuplicates` 批量合并 CSE 来源，`replaceAliases` 在记录直接来源后压缩链并保留各段符号视图。
+- `Program::captureSources` 在优化前按 `Signal::source_id` 保存原始位置、调用链及输入边。`MutableProgram::replaceAliases` 记录直接合并边，DCE 压缩仅重排运行图的节点编号。
 - BEIR text dump、validation、operation/type helpers、mutable builder 实现；Ite/Case 位值分析按结果位宽合并所有可达分支的已知位，常量条件可裁掉不可达结果并继续常量化。
 
 ### `src/backend/beopt.hpp`
@@ -286,7 +294,10 @@
 - common subexpression elimination。
 
 ### `src/backend/beopt_dce.hpp`
-- dead code elimination。
+- 调用 `MutableProgram::removeDeadNodes`，按可观察根计算存活集并压缩节点，同时重映射操作数、端口元素和调试引用。
+
+### `testv2/beir_dag_test.cpp`
+- 覆盖重复消费边、存活计数、图增长、拓扑序与位值失效、端口及调试引用重映射、别名链符号视图和环检测。
 
 ### `src/backend/beopt_predicate.hpp`
 - 同一边界需要验证两个极性且预算充足时，共用一次可达公式提取与 CNF 编码，保留两个方向独立的搜索预算。
@@ -330,12 +341,14 @@
 - 声明 SystemVerilog emitter。
 
 ### `src/backend/rtlgen.cpp`
+- `SourceResolver` 回溯合并与消除的定义，并沿临时节点找到保留的使用者。流水线拆分与寄存器继承 `source_id`。`signalLines` 一次索引 RTL 标识符，`collectDebugSignals` 与 `formatDebugReport` 共享同一批结构化记录。
 - 将 BEIR program emit 为 synthesizable SystemVerilog。流水线重载按寄存器表发射非阻塞 `always_ff`，可选同步复位／保持分支直接使用字面量；常量表识别不跨寄存器边界。
 - 加减法显式对齐结果位宽。乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
 - 支持 scalar/array ports、BEIR lookup、assign/operation lowering。符号扩展通过静态位选提取符号位，兼容未折叠的字面量。
 - 原生 BEIR Case 输出为带完整 default 的 `always_comb unique case (1'b1)`，向 RTL 工具声明分支条件互斥；省略位宽适配后的赋值表达式与 default 完全相同的分支。
 
 ### `src/backend/circt_bridge.hpp` / `src/backend/circt_bridge.cpp`
+- `Lowerer::collectAliases` 通过 MLIR SSA 定义所属的 BEIR 节点和 SV 导出的融合位置追踪重命名的临时信号。
 - 组合 BEIR 和物化后的 `pipeline::Program` 共用 Lowerer 及单一 `emitSystemVerilogImpl` 工具调用路径，生成 HW/Comb/Seq；保留 BEOPT 确定的运算位宽，避免二次范围收窄丢失进位。组合优化之后执行 `--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules --prettify-verilog --export-verilog`。
 - 寄存器 Q 预先登记，Seq 时序边界不按组合 Assign 展开；数组寄存器逐元素生成，Lookup/Assign 通过统一数组 SSA 解析访问 Q。控制端口显式收集并参加绑定／数组包装，支持同步复位、宽位初值和 valid 使能。
 - 支持标量组合运算、首真优先 Case、Aggregate-backed signal Lookup、动态位/片选择和动态位/片写入；module-body 端口绑定按 row-major 还原全部数组维度（包括单元素数组）；动态操作被 lower 为明确的组合选择网络。

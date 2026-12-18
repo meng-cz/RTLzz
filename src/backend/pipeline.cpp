@@ -336,6 +336,7 @@ Program build(const beir::Program& input, const Options& options) {
             while (!names.insert(reg.name).second) reg.name += "_";
             reg.type = program.signal(id).type;
             reg.debug = program.signal(id).debug;
+            reg.source_id = program.signal(id).source_id;
             if (program.signal(id).driver) addDebugInfoLocs(reg.debug, program.signal(id).driver->debug);
             addDebugMessage(reg.debug, "pipeline register for node " + std::to_string(id) + " at stage " + std::to_string(stage));
             addDebugDerivedOperand(reg.debug, Operand{OperandKind::Symbol, id});
@@ -356,6 +357,7 @@ Program build(const beir::Program& input, const Options& options) {
             while (!names.insert(reg.name).second) reg.name += "_";
             reg.type = program.signal(g.valid_input).type;
             reg.debug = program.signal(g.valid_input).debug;
+            reg.source_id = program.signal(g.valid_input).source_id;
             addDebugMessage(reg.debug, "pipeline valid at stage " + std::to_string(stage));
             Operation driver; driver.kind = OperationKind::Assign; driver.type = reg.type;
             Operand value; value.kind = OperandKind::Symbol; value.node = result.valid_nodes.back(); value.type = reg.type;

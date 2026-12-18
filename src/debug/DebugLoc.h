@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <memory>
 
 namespace pred {
 
@@ -10,6 +11,8 @@ struct DebugLoc {
     int column = 0;
     int end_line = 0;
     int end_column = 0;
+    // Shared by every cloned statement at an inline site.
+    std::shared_ptr<const DebugLoc> inlined_at;
 
     bool valid() const {
         return !file.empty() || line > 0 || column > 0 ||

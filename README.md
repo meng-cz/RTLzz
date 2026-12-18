@@ -103,6 +103,23 @@ including error snapshots. It takes precedence over `--rtl-debug-file`, regardle
 of argument order, and requires `--format rtl` (the default). Diagnostics still
 appear on stderr. Without this option, debug output behavior is unchanged.
 
+### Signal origins
+
+The RTL debug report includes an `origins` list of original C++ locations for
+each mapped signal. Inline frames, folded assignments and merged definitions
+survive dead-node compaction. Arithmetic decomposition and pipeline registers
+inherit the original computation. The resolver stops at surviving inputs and
+includes the original driver of an output binding. The list has no fixed
+location count limit. The short `primary` and `related` diagnostic lists keep
+their existing bounds.
+
+Library users can select `RtlDebugMode::Structured` or
+`RtlDebugMode::TextAndStructured` and inspect `RtlSignalDebugInfo::origin_locs`,
+`rtl_port_name` and `rtl_aliases`. The latter records CIRCT names when exported
+MLIR locations are available. Mode `None` skips source graph capture.
+VUL's `vulrtlgen` combines this information with its generated C++ line maps
+to support `vul-signal-tracer`.
+
 Backend structural optimization is enabled by default. `--beopt no-mux` disables
 proven-exclusive mux parallelization; `--beopt no-balance` disables associative
 tree balancing; `--beopt no-bit-updates` disables static bit-range update
@@ -123,3 +140,28 @@ Boolean control normalization lowers single-bit Boolean logic, including
 one-bit muxes with Boolean inputs, to AND gates and inversions. The optimizer
 preserves the mux truth table and treats wide data operations as separate
 inputs to the Boolean network.
+
+### Writing BEIR optimization passes
+
+Passes in `src/backend/beopt_*.hpp` receive a `beir::MutableProgram`.
+Use `program()` for read-only inspection and keep node IDs across insertions.
+The graph owns driver changes, debug metadata, use edges and analysis caches.
+
+- Use `editDriver(id, callback)` for an in-place change without insertion.
+  Return true exactly when the operation changed. Use `setAssign` or set
+  `op.debug.reason` to describe the rewrite.
+- Use `editWithTemps` when the callback needs `appendTemp`. The operation is
+  detached during the edit. Insertion may invalidate every borrowed signal or
+  driver reference. Copy required operands before insertion and look up other
+  nodes again by ID. Finish the edit before requesting a new analysis.
+- Use `replaceDriver` for a complete replacement, `mergeDuplicates` for CSE
+  and `replaceAliases` for assignment chains. `removeDeadNodes` compacts IDs,
+  remaps port and debug references and preserves original source identities.
+  Discard all live IDs and snapshots after compaction.
+- `topologicalOrder()` returns a cached traversal. Edits leave the current
+  traversal intact until another request rebuilds it. Call `ensureValueFacts()`
+  before reading fresh facts. `liveNodes()` and `useCounts()` return snapshots.
+  Counts include one use per observable signal. `uses(id)` lists actual
+  consumer slots, including repeated operands, and is valid until mutation.
+
+The full regression discovers `testv2/beir_dag_test.cpp` automatically.

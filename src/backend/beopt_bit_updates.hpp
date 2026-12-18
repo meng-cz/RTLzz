@@ -1,6 +1,6 @@
 #pragma once
 
-#include "backend/beopt_width.hpp"
+#include "backend/beir.hpp"
 
 #include <algorithm>
 #include <set>
@@ -15,42 +15,6 @@ struct Update {
     int hi = -1;
     Operand value;
 };
-
-inline std::vector<unsigned> useCounts(
-    const MutableProgram& graph,
-    const std::unordered_set<NodeId>& live) {
-    std::vector<unsigned> counts(graph.program().signals.size(), 0);
-    for (const auto& signal : graph.program().signals) {
-        if (!live.count(signal.id)) continue;
-        if (graph.isObservable(signal)) ++counts[signal.id];
-        if (!signal.driver) continue;
-        for (const auto& operand : signal.driver->operands) {
-            if (operand.kind == OperandKind::Symbol && operand.node < counts.size()) {
-                ++counts[operand.node];
-            }
-        }
-    }
-    return counts;
-}
-
-inline std::unordered_set<NodeId> reachable(const MutableProgram& graph) {
-    std::unordered_set<NodeId> live;
-    std::vector<NodeId> pending;
-    for (const auto& signal : graph.program().signals) {
-        if (graph.isObservable(signal)) pending.push_back(signal.id);
-    }
-    while (!pending.empty()) {
-        const NodeId id = pending.back();
-        pending.pop_back();
-        if (!live.insert(id).second) continue;
-        const auto& signal = graph.program().signal(id);
-        if (!signal.driver) continue;
-        for (const auto& operand : signal.driver->operands) {
-            if (operand.kind == OperandKind::Symbol) pending.push_back(operand.node);
-        }
-    }
-    return live;
-}
 
 inline bool compatibleWrite(const Operation& op, const ValueType& type) {
     return op.kind == OperationKind::WriteSlice &&
@@ -73,7 +37,7 @@ inline bool transparentAssign(const Operation& op, const ValueType& type) {
            op.operands[0].type.array_dims == type.array_dims;
 }
 
-inline Operand resizeValue(Program& program,
+inline Operand resizeValue(MutableProgram& graph,
                            Operand value,
                            int width,
                            const DebugInfo& debug) {
@@ -83,11 +47,11 @@ inline Operand resizeValue(Program& program,
     cast.type = ValueType{width, {}};
     cast.operands = {std::move(value)};
     cast.debug = debug;
-    return width_detail::appendTemp(program, cast.type, std::move(cast),
+    return graph.appendTemp({width, {}}, std::move(cast),
                                     "resize coalesced bit-range update value");
 }
 
-inline Operand slice(Program& program,
+inline Operand slice(MutableProgram& graph,
                      const Operand& source,
                      int lo,
                      int hi,
@@ -101,7 +65,7 @@ inline Operand slice(Program& program,
     op.hi = hi;
     op.operands = {source};
     op.debug = debug;
-    return width_detail::appendTemp(program, op.type, std::move(op),
+    return graph.appendTemp({width, {}}, std::move(op),
                                     "coalesced bit-range update piece");
 }
 
@@ -135,17 +99,17 @@ inline bool coalesceBitRangeUpdates(MutableProgram& graph,
     max_updates = std::min(max_updates, 4096u);
     max_pieces = std::min(max_pieces, 8192u);
 
-    Program& program = graph.program();
+    const auto& program = graph.program();
     const std::size_t original_count = program.signals.size();
-    const auto live = reachable(graph);
-    const auto use_count = useCounts(graph, live);
-    const auto order = width_detail::topologicalOrder(program);
+    const auto live = graph.liveNodes();
+    const auto use_count = graph.useCounts(&live);
+    const auto& order = graph.topologicalOrder();
     std::unordered_set<NodeId> consumed;
     bool changed = false;
 
     for (auto reverse = order.rbegin(); reverse != order.rend(); ++reverse) {
         const NodeId root = *reverse;
-        if (root >= original_count || !live.count(root) || consumed.count(root)) continue;
+        if (root >= original_count || !live[root] || consumed.count(root)) continue;
         const Signal& root_signal = program.signal(root);
         if (!root_signal.driver ||
             !compatibleWrite(*root_signal.driver, root_signal.type)) continue;
@@ -158,7 +122,7 @@ inline bool coalesceBitRangeUpdates(MutableProgram& graph,
         NodeId current = root;
 
         while (true) {
-            const Operation op = *program.signal(current).driver;
+            const Operation& op = *program.signal(current).driver;
             if (!compatibleWrite(op, type)) break;
             updates.push_back(Update{op.lo, op.hi, op.operands[1]});
             chain.push_back(current);
@@ -198,7 +162,7 @@ inline bool coalesceBitRangeUpdates(MutableProgram& graph,
         // Do not append casts until the size guards have accepted this chain:
         // a rejected candidate must leave the graph completely unchanged.
         for (auto& update : updates) {
-            update.value = resizeValue(program, std::move(update.value),
+            update.value = resizeValue(graph, std::move(update.value),
                                        update.hi - update.lo + 1, debug);
         }
 
@@ -242,7 +206,7 @@ inline bool coalesceBitRangeUpdates(MutableProgram& graph,
         operands.reserve(pieces.size());
         for (auto piece = pieces.rbegin(); piece != pieces.rend(); ++piece) {
             const int width = piece->hi - piece->lo + 1;
-            operands.push_back(slice(program, piece->source, piece->source_lo,
+            operands.push_back(slice(graph, piece->source, piece->source_lo,
                                      piece->source_lo + width - 1, debug));
         }
 
@@ -252,16 +216,12 @@ inline bool coalesceBitRangeUpdates(MutableProgram& graph,
         composed.type = type;
         composed.operands = std::move(operands);
         composed.debug = debug;
-        addDebugMessage(composed.debug,
-                        updates.size() > 1
-                            ? "coalesced bit-range update chain"
-                            : "lowered static bit-range update");
-        program.signal(root).driver = std::move(composed);
+        graph.replaceDriver(root, std::move(composed), updates.size() > 1
+            ? "coalesced bit-range update chain" : "lowered static bit-range update");
         consumed.insert(chain.begin(), chain.end());
         changed = true;
     }
 
-    if (changed) graph.markValueFactsDirty();
     return changed;
 }
 

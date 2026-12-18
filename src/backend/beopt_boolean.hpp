@@ -1,7 +1,6 @@
 #pragma once
 
 #include "backend/beopt_predicate.hpp"
-#include "backend/beopt_width.hpp"
 #include "backend/beopt_dce.hpp"
 
 #include <algorithm>
@@ -82,7 +81,7 @@ public:
         auto q = decoders_.find(query & ~Edge{1});
         if (q == decoders_.end()) return {};
         const auto& a = decoders_.at(assumption & ~Edge{1});
-        if (!predicate_detail::sameOperand(a.selector, q->second.selector)) return {};
+        if (!identicalOperand(a.selector, q->second.selector)) return {};
         bool equal = a.value == q->second.value;
         return (q->second.equal ? equal : !equal) != bool(query & 1);
     }
@@ -109,7 +108,7 @@ public:
     // widths and signed interpretation; mixed extensions remain opaque.
     struct Compare { Operand a, b; unsigned mask; };
     static std::optional<Compare> comparison(const Operand& value, const Program& program) {
-        const auto* op = predicate_detail::symbolDriver(value, program);
+        const auto* op = program.driverOf(value);
         if (!op || op->kind != OperationKind::Binary || op->operands.size()!=2) return {};
         unsigned mask;
         switch(op->op) {
@@ -120,7 +119,7 @@ public:
         }
         Operand a=op->operands[0], b=op->operands[1];
         if (a.type.isArray() || a.type.width<=0 ||
-            !predicate_detail::sameValueType(a.type,b.type) || a.signed_view!=b.signed_view)
+            !sameType(a.type,b.type) || a.signed_view!=b.signed_view)
             return {};
         for (const auto& v : {a,b}) if (v.kind==OperandKind::Literal &&
             (v.constant.width!=v.type.width || v.constant.signed_view!=v.signed_view)) return {};
@@ -136,8 +135,8 @@ public:
         auto add=[&](unsigned lhs,unsigned rhs) {
             result |= 1u << ((bool(a->mask&lhs)?2:0) | (bool(b->mask&rhs)?1:0));
         };
-        if (predicate_detail::sameOperand(a->a,b->a) && predicate_detail::sameOperand(a->b,b->b)) {
-            if (predicate_detail::sameOperand(a->a,a->b)) add(2,2);
+        if (identicalOperand(a->a,b->a) && identicalOperand(a->b,b->b)) {
+            if (identicalOperand(a->a,a->b)) add(2,2);
             else for (unsigned r : {1u,2u,4u}) add(r,r);
             return result;
         }
@@ -149,7 +148,7 @@ public:
             }
         };
         orient(*a); orient(*b);
-        if (!predicate_detail::sameOperand(a->a,b->a) || a->b.kind!=OperandKind::Literal ||
+        if (!identicalOperand(a->a,b->a) || a->b.kind!=OperandKind::Literal ||
             b->b.kind!=OperandKind::Literal || a->a.signed_view) return 15;
         auto limbs=[](Operand v) {
             v.constant.limbs.resize((v.type.width+63)/64,0);
@@ -189,7 +188,7 @@ public:
                 if(found!=seen.end() && found->second<=depth) return;
                 seen[v]=depth;
                 if(depth==3) return;
-                if(const auto* op=predicate_detail::symbolDriver(v,program))
+                if(const auto* op=program.driverOf(v))
                     for(const auto& child:op->operands) visit(child,depth+1);
             };
             visit(operands_[i],0);
@@ -221,10 +220,10 @@ public:
                     formulas.push_back({kind,a,b}); return unsigned(formulas.size()-1);
                 };
                 if(v.kind==OperandKind::Literal) return add(1,!v.constant.isZero());
-                const auto* op=predicate_detail::symbolDriver(v,program);
+                const auto* op=program.driverOf(v);
                 if(op && depth<3) {
                     if(op->kind==OperationKind::Assign && op->operands.size()==1 &&
-                       predicate_detail::sameValueType(op->type,op->operands[0].type))
+                       sameType(op->type,op->operands[0].type))
                         return build(op->operands[0],depth+1);
                     if(op->kind==OperationKind::Unary && op->op==OpCode::LogicNot && op->operands.size()==1)
                         return add(2,build(op->operands[0],depth+1));
@@ -238,7 +237,7 @@ public:
                     }
                 }
                 unsigned k=0;
-                while(k<atoms.size() && !predicate_detail::sameOperand(atoms[k],v)) ++k;
+                while(k<atoms.size() && !identicalOperand(atoms[k],v)) ++k;
                 if(k==atoms.size()) atoms.push_back(v);
                 overflow |= atoms.size()>8;
                 return add(0,k);
@@ -766,8 +765,8 @@ inline Operand constant(bool value) {
 
 inline bool normalizeBooleanControl(MutableProgram& graph) {
     using namespace boolean_detail;
-    Program& program = graph.program();
-    const auto order = width_detail::topologicalOrder(program);
+    const auto& program = graph.program();
+    const auto& order = graph.topologicalOrder();
     const std::size_t count = program.signals.size();
     std::vector<bool> internal(count), output(count);
     for (const auto& signal : program.signals) {
@@ -900,16 +899,15 @@ inline bool normalizeBooleanControl(MutableProgram& graph) {
         Operand operand;
         auto found = representatives.find(value);
         if (found == representatives.end()) {
-            operand = width_detail::appendTemp(program, {1, {}}, std::move(op), "normalized shared Boolean DAG");
+            operand = graph.appendTemp({1, {}}, std::move(op), "normalized shared Boolean DAG");
             changed = true;
         } else {
             auto& signal = program.signal(found->second);
-            op.debug = signal.driver->debug; op.source_locs = signal.driver->source_locs;
             if (!(graph.operationSignature(*signal.driver) == graph.operationSignature(op))) {
-                signal.driver = std::move(op); changed = true;
+                graph.replaceDriver(signal.id, std::move(op), "normalized shared Boolean DAG");
+                changed = true;
             }
-            operand.kind = OperandKind::Symbol; operand.node = signal.id;
-            operand.text = signal.name; operand.type = signal.type;
+            operand = graph.symbolOperand(signal);
         }
         emitted.emplace(value, operand);
     };
@@ -941,13 +939,12 @@ inline bool normalizeBooleanControl(MutableProgram& graph) {
         if (operand.kind == OperandKind::Symbol && operand.node == id) continue;
         auto& signal = program.signal(static_cast<NodeId>(id));
         Operation op; op.kind = OperationKind::Assign; op.type = signal.type;
-        op.operands = {operand}; op.debug = signal.driver->debug;
-        op.source_locs = signal.driver->source_locs;
+        op.operands = {operand};
         if (!(graph.operationSignature(*signal.driver) == graph.operationSignature(op))) {
-            signal.driver = std::move(op); changed = true;
+            graph.replaceDriver(signal.id, std::move(op), "normalized shared Boolean DAG");
+            changed = true;
         }
     }
-    if (changed) graph.markValueFactsDirty();
     // Remove superseded Boolean nodes and their now-unused cones from BEIR.
     return eliminateDeadNodes(graph) || changed;
 }

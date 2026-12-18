@@ -41,7 +41,7 @@ struct Builder {
         op.kind = kind;
         op.op = code;
         op.operands = std::move(args);
-        return width::appendTemp(p, {n, {}}, std::move(op), "pipeline arithmetic decomposition");
+        return p.appendTemp({n, {}}, std::move(op), "pipeline arithmetic decomposition");
     }
 
     Operand resize(Operand x, int n, bool sign) {
@@ -148,6 +148,7 @@ std::string rewrite(beir::Program& p, NodeId id, Plan plan) {
     // Copy the driver because appending temporaries may relocate signals.
     auto op = *p.signal(id).driver;
     Builder builder{p, op, op.type.width};
+    const auto first = p.signals.size();
     const bool mul = op.op == OpCode::Mul;
     auto result = mul ? builder.multiply(plan) : builder.add(plan);
     std::string description = "node=" + std::to_string(id) + " ";
@@ -162,8 +163,11 @@ std::string rewrite(beir::Program& p, NodeId id, Plan plan) {
     }
     // Keep the observable node, debug identity, fan-out and port anchors.
     auto& signal = p.signal(id);
-    width::setAssign(*signal.driver, result, signal.type, description, p);
-    addDebugMessage(signal.debug, description);
+    for (auto i = first; i < p.signals.size(); ++i)
+        p.signals[i].source_id = signal.source_id;
+    setAssign(*signal.driver, result, signal.type, description);
+    refreshOperationDebug(*signal.driver, p, description);
+    signal.debug = signal.driver->debug;
     return description;
 }
 } // namespace

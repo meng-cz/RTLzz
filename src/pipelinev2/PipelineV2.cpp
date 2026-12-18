@@ -548,6 +548,8 @@ PipelineResult compile(const PipelineConfig& config) {
         current_debug_signals = [&s11]() { return rtlgen::collectDebugSignals(*s11.program, ""); };
 
         beir_program = *s11.program;
+        if (config.rtl_debug_output != RtlDebugOutputKind::None)
+            beir_program.captureSources();
         beir::opt::Options optimization_options =
             beir::opt::parseOptions(config.beopt_args);
         if (config.use_circt) {
@@ -585,6 +587,7 @@ PipelineResult compile(const PipelineConfig& config) {
         }
         const auto& debug_program = result.pipeline_program
             ? result.pipeline_program->rtl_program : beir_program;
+        std::unordered_map<beir::NodeId, std::vector<std::string>> aliases;
         switch (config.output_kind) {
         case OutputKind::Beir:
             result.output_text = result.pipeline_program
@@ -606,6 +609,7 @@ PipelineResult compile(const PipelineConfig& config) {
                     return errorResult("circt", detail, std::nullopt, current_debug_text, current_debug_signals);
                 }
                 result.output_text = std::move(circt_result.verilog);
+                aliases = std::move(circt_result.aliases);
             } else {
                 if (result.pipeline_program) {
                     result.output_text = config.rtl_module_body
@@ -617,15 +621,18 @@ PipelineResult compile(const PipelineConfig& config) {
                         : rtlgen::emitSystemVerilog(beir_program);
                 }
             }
-            if (config.rtl_debug_output == RtlDebugOutputKind::Structured) {
-                result.rtl_debug_signals =
-                    rtlgen::collectDebugSignals(debug_program, result.output_text);
-            } else if (config.rtl_debug_output == RtlDebugOutputKind::Text) {
-                result.rtl_debug_text = rtlgen::emitDebugReport(debug_program,
-                                                                result.output_text);
+            if (config.rtl_debug_output != RtlDebugOutputKind::None) {
+                auto signals = rtlgen::collectDebugSignals(debug_program, result.output_text);
+                for (auto &[id, names] : aliases)
+                    signals.at(id).rtl_aliases = std::move(names);
+                if (config.rtl_debug_output != RtlDebugOutputKind::Structured) {
+                    result.rtl_debug_text = rtlgen::formatDebugReport(debug_program, signals);
+                    if (result.pipeline_program)
+                        result.rtl_debug_text += pipeline::emitReport(*result.pipeline_program);
+                }
+                if (config.rtl_debug_output != RtlDebugOutputKind::Text)
+                    result.rtl_debug_signals = std::move(signals);
             }
-            if (result.pipeline_program && config.rtl_debug_output == RtlDebugOutputKind::Text)
-                result.rtl_debug_text += pipeline::emitReport(*result.pipeline_program);
             break;
         case OutputKind::PortMetadata:
             break;

@@ -703,16 +703,45 @@ private:
 
         bool needs_writeback = call_stmt.call_result.has_value() && !isVoidType(callee.return_type);
         auto* writeback = needs_writeback ? appendBlock(caller) : nullptr;
+        auto site = std::make_shared<const DebugLoc>(call_stmt.debug_loc);
+        // The cached callee may already contain nested inlines. Append the
+        // outer frame without modifying the cache or losing the inner call.
+        std::unordered_map<const DebugLoc*, std::shared_ptr<const DebugLoc>> frames;
+        auto extend = [&](auto&& self, const std::shared_ptr<const DebugLoc>& frame)
+            -> std::shared_ptr<const DebugLoc> {
+            if (!frame) return site;
+            auto found = frames.find(frame.get());
+            if (found != frames.end()) return found->second;
+            auto copy = std::make_shared<DebugLoc>(*frame);
+            copy->inlined_at = self(self, frame->inlined_at);
+            frames.emplace(frame.get(), copy);
+            return copy;
+        };
 
         for (const auto& old_block : callee.blocks) {
             auto& clone = *caller.blocks[static_cast<std::size_t>(block_map.at(old_block->id))];
             clone.stmts.clear();
             clone.loop_stack.clear();
             for (const auto& stmt : old_block->stmts) {
-                clone.stmts.push_back(CFGStmt{stmt.kind, remapStmt(caller, stmt.stmt, symbol_map)});
+                auto mapped = remapStmt(caller, stmt.stmt, symbol_map);
+                if (mapped) {
+                    if (mapped->debug_loc.valid())
+                        mapped->debug_loc.inlined_at = extend(extend, mapped->debug_loc.inlined_at);
+                    else
+                        mapped->debug_loc = *site;
+                    if (mapped->op.debug_loc.valid())
+                        mapped->op.debug_loc.inlined_at = extend(extend, mapped->op.debug_loc.inlined_at);
+                    else
+                        mapped->op.debug_loc = mapped->debug_loc;
+                }
+                clone.stmts.push_back(CFGStmt{stmt.kind, std::move(mapped)});
             }
             clone.terminator = remapTerminator(caller, old_block->terminator,
                                                symbol_map, block_map, callee.exit);
+            auto &condition = clone.terminator.condition.debug_loc;
+            condition.inlined_at = extend(extend, condition.inlined_at);
+            auto &selector = clone.terminator.switch_value.debug_loc;
+            selector.inlined_at = extend(extend, selector.inlined_at);
             if (old_block->id == callee.exit) {
                 setJump(clone, writeback ? writeback->id : continuation->id);
             }

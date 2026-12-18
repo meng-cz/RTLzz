@@ -5,10 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <queue>
-#include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,26 +61,6 @@ inline bool getBit(const std::vector<std::uint64_t>& limbs, int bit) {
     return ((limbs[limb] >> (bit % 64)) & 1ULL) != 0;
 }
 
-inline DebugInfo generatedDebug(std::string reason,
-                                const std::vector<Operand>& operands = {},
-                                const Program* program = nullptr,
-                                const std::vector<DebugLoc>& inherited_locs = {}) {
-    DebugInfo debug;
-    debug.origin = DebugOrigin::Generated;
-    addDebugMessage(debug, reason);
-    debug.reason = std::move(reason);
-    addDebugLocs(debug, inherited_locs);
-    for (const auto& operand : operands) {
-        if (operand.kind == OperandKind::Symbol && operand.node != kInvalidNodeId) {
-            debug.derived_nodes.push_back(operand.node);
-        } else if (!operand.text.empty()) {
-            debug.derived_names.push_back(operand.text);
-        }
-    }
-    if (program) addOperandDebugLocs(debug, *program, operands);
-    return debug;
-}
-
 inline Operand literal(std::uint64_t value, int width) {
     Operand operand;
     operand.kind = OperandKind::Literal;
@@ -126,58 +103,17 @@ inline Operand zeroLiteral(const ValueType& type) {
     return operand;
 }
 
-inline void clearOperationShape(Operation& op) {
-    op.op = OpCode::None;
-    op.operands.clear();
-    op.signed_truncation = false;
-    op.to_width = 0;
-    op.hi = -1;
-    op.lo = -1;
-    op.bit = -1;
-    op.times = 0;
-}
-
-inline std::vector<DebugLoc> inheritedLocs(const Operation& op) {
-    std::vector<DebugLoc> locs = op.source_locs;
-    locs.insert(locs.end(), op.debug.source_locs.begin(), op.debug.source_locs.end());
-    return locs;
-}
-
-inline void finishDebug(Operation& op, const std::string& reason, const Program& program, std::vector<DebugLoc> locs) {
-    DebugInfo previous_debug = op.debug;
-    op.debug = generatedDebug(reason, op.operands, &program, locs);
-    addDebugInfoLocs(op.debug, previous_debug);
-    addDebugMessage(op.debug, reason);
-    op.debug.reason = reason;
-    op.source_locs = op.debug.source_locs;
-}
-
-inline void setAssign(Operation& op,
-                      Operand operand,
-                      const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
-    op.kind = OperationKind::Assign;
-    op.operands.push_back(std::move(operand));
-    op.type = type;
-    finishDebug(op, reason, program, std::move(locs));
-}
-
 inline void setResize(Operation& op,
                       OperationKind kind,
                       Operand operand,
                       const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
+                      const std::string& reason) {
+    resetOperationShape(op);
     op.kind = kind;
     op.operands.push_back(std::move(operand));
     op.type = type;
     op.to_width = widthOf(type);
-    finishDebug(op, reason, program, std::move(locs));
+    op.debug.reason = reason;
 }
 
 inline void setSlice(Operation& op,
@@ -185,46 +121,40 @@ inline void setSlice(Operation& op,
                      int lo,
                      int width,
                      const ValueType& type,
-                     const std::string& reason,
-                     const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
+                     const std::string& reason) {
+    resetOperationShape(op);
     op.kind = OperationKind::Slice;
     op.operands.push_back(std::move(operand));
     op.type = type;
     op.lo = lo;
     op.hi = lo + width - 1;
-    finishDebug(op, reason, program, std::move(locs));
+    op.debug.reason = reason;
 }
 
 inline void setBitSelect(Operation& op,
                          Operand operand,
                          int bit,
                          const ValueType& type,
-                         const std::string& reason,
-                         const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
+                         const std::string& reason) {
+    resetOperationShape(op);
     op.kind = OperationKind::BitSelect;
     op.operands.push_back(std::move(operand));
     op.type = type;
     op.bit = bit;
-    finishDebug(op, reason, program, std::move(locs));
+    op.debug.reason = reason;
 }
 
 inline void setRepeat(Operation& op,
                       Operand operand,
                       int times,
                       const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
+                      const std::string& reason) {
+    resetOperationShape(op);
     op.kind = OperationKind::Repeat;
     op.operands.push_back(std::move(operand));
     op.type = type;
     op.times = times;
-    finishDebug(op, reason, program, std::move(locs));
+    op.debug.reason = reason;
 }
 
 inline void setBinary(Operation& op,
@@ -232,16 +162,14 @@ inline void setBinary(Operation& op,
                       Operand lhs,
                       Operand rhs,
                       const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> locs = inheritedLocs(op);
-    clearOperationShape(op);
+                      const std::string& reason) {
+    resetOperationShape(op);
     op.kind = OperationKind::Binary;
     op.op = opcode;
     op.operands.push_back(std::move(lhs));
     op.operands.push_back(std::move(rhs));
     op.type = type;
-    finishDebug(op, reason, program, std::move(locs));
+    op.debug.reason = reason;
 }
 
 inline void setSelect(Operation& op,
@@ -249,15 +177,14 @@ inline void setSelect(Operation& op,
                       int lo,
                       int width,
                       const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
+                      const std::string& reason) {
     int operand_width = widthOf(operand.type);
     if (lo == 0 && width == operand_width) {
-        setAssign(op, std::move(operand), type, reason, program);
+        setAssign(op, std::move(operand), type, reason);
     } else if (lo == 0) {
-        setResize(op, OperationKind::Trunc, std::move(operand), type, reason, program);
+        setResize(op, OperationKind::Trunc, std::move(operand), type, reason);
     } else {
-        setSlice(op, std::move(operand), lo, width, type, reason, program);
+        setSlice(op, std::move(operand), lo, width, type, reason);
     }
 }
 
@@ -288,121 +215,91 @@ inline bool selectedRange(const Operation& op, int& lo, int& width) {
     return false;
 }
 
-inline std::string makeTempName(const Program& program) {
-    if (!program.temp_names_initialized) {
-        for (const auto& signal : program.signals) program.temp_names.insert(signal.name);
-        program.next_temp_name = program.signals.size();
-        program.temp_names_initialized = true;
-    }
-    for (;;) {
-        std::string name = "__beopt_width_" + std::to_string(program.next_temp_name++);
-        if (program.temp_names.insert(name).second) return name;
-    }
-}
-
-inline Operand appendTemp(Program& program, ValueType type, Operation driver, std::string reason) {
-    Signal signal;
-    signal.id = static_cast<NodeId>(program.signals.size());
-    signal.name = makeTempName(program);
-    signal.type = type;
-    driver.type = type;
-    if (driver.debug.reason.empty()) driver.debug = generatedDebug(reason, driver.operands, &program);
-    driver.source_locs = driver.debug.source_locs;
-    signal.debug = driver.debug;
-    signal.driver = std::move(driver);
-    program.signals.push_back(std::move(signal));
-
-    Operand operand;
-    operand.kind = OperandKind::Symbol;
-    operand.node = program.signals.back().id;
-    operand.text = program.signals.back().name;
-    operand.type = type;
-    return operand;
-}
-
-inline Operand appendBinaryTemp(Program& program,
+inline Operand appendBinaryTemp(MutableProgram& graph,
                                 OpCode opcode,
                                 Operand lhs,
                                 Operand rhs,
                                 ValueType type,
                                 std::string reason) {
     Operation op;
-    setBinary(op, opcode, std::move(lhs), std::move(rhs), type, reason, program);
-    return appendTemp(program, type, std::move(op), reason);
+    setBinary(op, opcode, std::move(lhs), std::move(rhs), type, reason);
+    return graph.appendTemp(type, std::move(op), reason);
 }
 
-inline Operand appendResizeTemp(Program& program,
+template<class Builder>
+inline Operand appendResizeTemp(Builder& graph,
                                 Operand operand,
                                 ValueType type,
                                 OperationKind kind,
                                 std::string reason) {
     Operation op;
-    setResize(op, kind, std::move(operand), type, reason, program);
-    return appendTemp(program, type, std::move(op), reason);
+    setResize(op, kind, std::move(operand), type, reason);
+    return graph.appendTemp(type, std::move(op), reason);
 }
 
-inline Operand appendBitSelectTemp(Program& program, Operand operand, int bit, ValueType type, std::string reason) {
+inline Operand appendBitSelectTemp(MutableProgram& graph, Operand operand, int bit, ValueType type, std::string reason) {
     Operation op;
-    setBitSelect(op, std::move(operand), bit, type, reason, program);
-    return appendTemp(program, type, std::move(op), reason);
+    setBitSelect(op, std::move(operand), bit, type, reason);
+    return graph.appendTemp(type, std::move(op), reason);
 }
 
-inline Operand appendSliceTemp(Program& program,
+template<class Builder>
+inline Operand appendSliceTemp(Builder& graph,
                                Operand operand,
                                int lo,
                                int width,
                                ValueType type,
                                std::string reason) {
     Operation op;
-    setSlice(op, std::move(operand), lo, width, type, reason, program);
-    return appendTemp(program, type, std::move(op), reason);
+    setSlice(op, std::move(operand), lo, width, type, reason);
+    return graph.appendTemp(type, std::move(op), reason);
 }
 
-inline Operand appendWidthNormalizedTemp(Program& program, Operand operand, ValueType type, std::string reason) {
+inline Operand appendWidthNormalizedTemp(MutableProgram& graph, Operand operand, ValueType type, std::string reason) {
     int operand_width = widthOf(operand.type);
     int target_width = widthOf(type);
     if (operand_width == target_width) return operand;
     OperationKind kind = operand_width < target_width ? OperationKind::ZExt : OperationKind::Trunc;
-    return appendResizeTemp(program, std::move(operand), type, kind, std::move(reason));
+    return appendResizeTemp(graph, std::move(operand), type, kind, std::move(reason));
 }
 
-inline Operand appendTruncTemp(Program& program, Operand operand, int width) {
+inline Operand appendTruncTemp(MutableProgram& graph, Operand operand, int width) {
     bool signed_view = operand.signed_view;
     ValueType type = operand.type;
     type.width = width;
     Operation op;
     setResize(op, OperationKind::Trunc, std::move(operand), type,
-              "inserted truncation for comprehensive width optimization", program);
-    Operand out = appendTemp(program, type, std::move(op), "inserted truncation for comprehensive width optimization");
+              "inserted truncation for comprehensive width optimization");
+    Operand out = graph.appendTemp(type, std::move(op), "inserted truncation for comprehensive width optimization");
     out.signed_view = signed_view;
     return out;
 }
 
-inline Operand appendZExtTemp(Program& program, Operand operand, int width) {
+inline Operand appendZExtTemp(MutableProgram& graph, Operand operand, int width) {
     bool signed_view = operand.signed_view;
     ValueType type = operand.type;
     type.width = width;
     Operation op;
     setResize(op, OperationKind::ZExt, std::move(operand), type,
-              "inserted zero extension for comprehensive width optimization", program);
-    Operand out = appendTemp(program, type, std::move(op), "inserted zero extension for comprehensive width optimization");
+              "inserted zero extension for comprehensive width optimization");
+    Operand out = graph.appendTemp(type, std::move(op), "inserted zero extension for comprehensive width optimization");
     out.signed_view = signed_view;
     return out;
 }
 
-inline Operand appendSExtTemp(Program& program, Operand operand, int width) {
+inline Operand appendSExtTemp(MutableProgram& graph, Operand operand, int width) {
     bool signed_view = operand.signed_view;
     ValueType type = operand.type;
     type.width = width;
     Operation op;
     setResize(op, OperationKind::SExt, std::move(operand), type,
-              "inserted sign extension for comprehensive width optimization", program);
-    Operand out = appendTemp(program, type, std::move(op), "inserted sign extension for comprehensive width optimization");
+              "inserted sign extension for comprehensive width optimization");
+    Operand out = graph.appendTemp(type, std::move(op), "inserted sign extension for comprehensive width optimization");
     out.signed_view = signed_view;
     return out;
 }
 
-inline bool rewriteIdentity(Operation& op, Program& program) {
+inline bool rewriteIdentity(Operation& op) {
     if (op.operands.size() != 1) return false;
     const int out_width = widthOf(op.type);
     const int in_width = widthOf(op.operands[0].type);
@@ -411,17 +308,18 @@ inline bool rewriteIdentity(Operation& op, Program& program) {
          op.kind == OperationKind::SExt ||
          op.kind == OperationKind::Trunc) &&
         out_width == in_width) {
-        setAssign(op, op.operands[0], op.type, "removed identity width operation", program);
+        setAssign(op, op.operands[0], op.type, "removed identity width operation");
         return true;
     }
     if (op.kind == OperationKind::Slice && op.lo == 0 && out_width == in_width) {
-        setAssign(op, op.operands[0], op.type, "removed full-width slice", program);
+        setAssign(op, op.operands[0], op.type, "removed full-width slice");
         return true;
     }
     return false;
 }
 
-inline bool rewriteSelectAfterWiden(Operation& op, Program& program) {
+inline bool rewriteSelectAfterWiden(Operation& op, MutableProgram& graph) {
+    const auto& program = graph.program();
     int lo = 0;
     int out_width = 0;
     if (!selectedRange(op, lo, out_width)) return false;
@@ -438,33 +336,33 @@ inline bool rewriteSelectAfterWiden(Operation& op, Program& program) {
 
     if (hi < inner_width) {
         setSelect(op, std::move(inner), lo, out_width, op.type,
-                  "folded select of widened value into original operand select", program);
+                  "folded select of widened value into original operand select");
         return true;
     }
 
     if (lo == 0) {
         OperationKind replacement = widen_op.kind == OperationKind::SExt ? OperationKind::SExt : OperationKind::ZExt;
         setResize(op, replacement, std::move(inner), op.type,
-                  "folded truncate of widened value into narrower extension", program);
+                  "folded truncate of widened value into narrower extension");
         return true;
     }
 
     if (lo >= inner_width) {
         if (isZeroExtLike(widen_op.kind)) {
             setAssign(op, zeroLiteral(op.type), op.type,
-                      "folded high zero slice of zero-extended value", program);
+                      "folded high zero slice of zero-extended value");
             return true;
         }
         if (widen_op.kind == OperationKind::SExt) {
             ValueType bit_type{1, {}};
-            Operand sign_bit = appendBitSelectTemp(program, std::move(inner), inner_width - 1, bit_type,
+            Operand sign_bit = appendBitSelectTemp(graph, std::move(inner), inner_width - 1, bit_type,
                                                    "extracted sign bit for high slice of sign-extended value");
             if (out_width == 1) {
                 setAssign(op, std::move(sign_bit), op.type,
-                          "folded one-bit high slice of sign-extended value", program);
+                          "folded one-bit high slice of sign-extended value");
             } else {
                 setRepeat(op, std::move(sign_bit), out_width, op.type,
-                          "folded high slice of sign-extended value into sign-bit repeat", program);
+                          "folded high slice of sign-extended value into sign-bit repeat");
             }
             return true;
         }
@@ -473,14 +371,15 @@ inline bool rewriteSelectAfterWiden(Operation& op, Program& program) {
     if (lo > 0) {
         if (widen_op.kind == OperationKind::SExt) inner.signed_view = true;
         setBinary(op, OpCode::Shr, std::move(inner), literal(static_cast<std::uint64_t>(lo), 32), op.type,
-                  "folded slice of widened value into shift", program);
+                  "folded slice of widened value into shift");
         return true;
     }
 
     return false;
 }
 
-inline bool rewriteWidenAfterSelect(Operation& op, Program& program) {
+inline bool rewriteWidenAfterSelect(Operation& op, MutableProgram& graph) {
+    const auto& program = graph.program();
     if (!(op.kind == OperationKind::Cast || op.kind == OperationKind::ZExt || op.kind == OperationKind::SExt) ||
         op.operands.size() != 1) {
         return false;
@@ -509,52 +408,52 @@ inline bool rewriteWidenAfterSelect(Operation& op, Program& program) {
                     int slice_width = std::min(out_width, inner_width - lo);
                     ValueType slice_type = op.type;
                     slice_type.width = slice_width;
-                    shifted = appendSliceTemp(program, std::move(inner), lo, slice_width, slice_type,
+                    shifted = appendSliceTemp(graph, std::move(inner), lo, slice_width, slice_type,
                                               "sliced source before zero-ext select simplification");
                     if (slice_width < out_width) {
-                        shifted = appendZExtTemp(program, std::move(shifted), out_width);
+                        shifted = appendZExtTemp(graph, std::move(shifted), out_width);
                     }
                 }
             } else {
-                shifted = appendBinaryTemp(program, OpCode::Shr, std::move(inner),
+                shifted = appendBinaryTemp(graph, OpCode::Shr, std::move(inner),
                                            literal(static_cast<std::uint64_t>(lo), 32),
                                            op.type,
                                            "shifted source before zero-ext select simplification");
             }
         } else {
-            shifted = appendWidthNormalizedTemp(program, std::move(shifted), op.type,
+            shifted = appendWidthNormalizedTemp(graph, std::move(shifted), op.type,
                                                 "normalized source width before zero-ext select simplification");
         }
         if (selected_width >= out_width) {
             setAssign(op, std::move(shifted), op.type,
-                      "folded zero extension after full-width select into assignment", program);
+                      "folded zero extension after full-width select into assignment");
             return true;
         }
         setBinary(op, OpCode::BitAnd, std::move(shifted), maskLiteral(selected_width, out_width), op.type,
-                  "folded zero extension after select into mask", program);
+                  "folded zero extension after select into mask");
         return true;
     }
 
     if (op.kind == OperationKind::SExt && out_width > selected_width) {
         Operand shifted = inner;
         if (lo > 0) {
-            shifted = appendBinaryTemp(program, OpCode::Shr, std::move(inner),
+            shifted = appendBinaryTemp(graph, OpCode::Shr, std::move(inner),
                                        literal(static_cast<std::uint64_t>(lo), 32),
                                        op.type,
                                        "shifted source before sign-ext select simplification");
         }
-        Operand masked = appendBinaryTemp(program, OpCode::BitAnd, std::move(shifted),
+        Operand masked = appendBinaryTemp(graph, OpCode::BitAnd, std::move(shifted),
                                           maskLiteral(selected_width, out_width),
                                           op.type,
                                           "masked selected bits before sign extension");
         int shift = out_width - selected_width;
-        Operand left = appendBinaryTemp(program, OpCode::Shl, std::move(masked),
+        Operand left = appendBinaryTemp(graph, OpCode::Shl, std::move(masked),
                                         literal(static_cast<std::uint64_t>(shift), 32),
                                         op.type,
                                         "aligned selected sign bit before sign extension");
         left.signed_view = true;
         setBinary(op, OpCode::Shr, std::move(left), literal(static_cast<std::uint64_t>(shift), 32), op.type,
-                  "folded sign extension after select into shifts", program);
+                  "folded sign extension after select into shifts");
         return true;
     }
 
@@ -565,7 +464,8 @@ inline bool rewriteWidenAfterSelect(Operation& op, Program& program) {
 // reach the comparator; a bit known to disagree determines its result outright.
 // Keep this restricted to equally wide, unsigned operands so that shortening
 // the comparison cannot change an implicit sign/zero extension.
-inline bool rewriteKnownBitsEquality(Operation& op, Program& program) {
+inline bool rewriteKnownBitsEquality(Operation& op, MutableProgram& graph) {
+    const auto& program = graph.program();
     if (op.kind != OperationKind::Binary ||
         (op.op != OpCode::Eq && op.op != OpCode::Ne) ||
         op.operands.size() != 2) return false;
@@ -595,14 +495,14 @@ inline bool rewriteKnownBitsEquality(Operation& op, Program& program) {
         const int right = known(rhs, bit);
         if (left >= 0 && right >= 0 && left != right) {
             setAssign(op, literal(op.op == OpCode::Ne ? 1 : 0, widthOf(op.type)),
-                      op.type, "folded equality with conflicting known bits", program);
+                      op.type, "folded equality with conflicting known bits");
             return true;
         }
         if (highest_unresolved < 0 && (left < 0 || right < 0)) highest_unresolved = bit;
     }
     if (highest_unresolved < 0) {
         setAssign(op, literal(op.op == OpCode::Eq ? 1 : 0, widthOf(op.type)),
-                  op.type, "folded equality with matching known bits", program);
+                  op.type, "folded equality with matching known bits");
         return true;
     }
 
@@ -621,20 +521,20 @@ inline bool rewriteKnownBitsEquality(Operation& op, Program& program) {
             widthOf(signal->driver->operands[0].type) == narrow_width) {
             return signal->driver->operands[0];
         }
-        return appendTruncTemp(program, std::move(operand), narrow_width);
+        return appendTruncTemp(graph, std::move(operand), narrow_width);
     };
     Operand narrow_lhs = narrow(lhs);
     Operand narrow_rhs = narrow(rhs);
     setBinary(op, op.op, std::move(narrow_lhs), std::move(narrow_rhs), op.type,
-              "removed matching known high bits from equality", program);
+              "removed matching known high bits from equality");
     return true;
 }
 
-inline bool simplifyWidthOperation(Operation& op, Program& program) {
-    return rewriteKnownBitsEquality(op, program) ||
-           rewriteIdentity(op, program) ||
-           rewriteSelectAfterWiden(op, program) ||
-           rewriteWidenAfterSelect(op, program);
+inline bool simplifyWidthOperation(Operation& op, MutableProgram& graph) {
+    return rewriteKnownBitsEquality(op, graph) ||
+           rewriteIdentity(op) ||
+           rewriteSelectAfterWiden(op, graph) ||
+           rewriteWidenAfterSelect(op, graph);
 }
 
 inline bool lowBitClosedBinary(OpCode op) {
@@ -668,45 +568,6 @@ inline bool narrowableOperation(const Operation& op) {
     }
 }
 
-inline std::vector<NodeId> topologicalOrder(const Program& program) {
-    std::vector<std::vector<NodeId>> users(program.signals.size());
-    std::vector<std::size_t> indegree(program.signals.size(), 0);
-    for (const auto& signal : program.signals) {
-        if (signal.id >= program.signals.size()) {
-            throw std::runtime_error("BEIR width optimization requires dense NodeId indices");
-        }
-        if (!signal.driver) continue;
-        for (const auto& operand : signal.driver->operands) {
-            if (operand.kind != OperandKind::Symbol) continue;
-            if (operand.node >= program.signals.size() || !program.findSignal(operand.node)) {
-                throw std::runtime_error("BEIR width optimization found dependency on unknown node");
-            }
-            users[operand.node].push_back(signal.id);
-            ++indegree[signal.id];
-        }
-    }
-
-    std::queue<NodeId> ready;
-    for (const auto& signal : program.signals) {
-        if (indegree[signal.id] == 0) ready.push(signal.id);
-    }
-
-    std::vector<NodeId> order;
-    order.reserve(program.signals.size());
-    while (!ready.empty()) {
-        NodeId id = ready.front();
-        ready.pop();
-        order.push_back(id);
-        for (NodeId user : users[id]) {
-            if (--indegree[user] == 0) ready.push(user);
-        }
-    }
-    if (order.size() != program.signals.size()) {
-        throw std::runtime_error("BEIR width optimization requires an acyclic signal dependency graph");
-    }
-    return order;
-}
-
 inline int factsEffectiveWidth(const Signal& signal) {
     int declared = widthOf(signal.type);
     if (!signal.value.valid || signal.value.width <= 0) return declared;
@@ -728,28 +589,6 @@ inline int literalEffectiveWidth(const Operand& operand) {
             return std::min(width, bit + 1 + static_cast<int>(signed_use));
     }
     return 1;
-}
-
-inline bool sameValueType(const ValueType& lhs, const ValueType& rhs) {
-    return lhs.width == rhs.width && lhs.array_dims == rhs.array_dims;
-}
-
-inline bool sameConstant(const Operand::Constant& lhs, const Operand::Constant& rhs) {
-    return lhs.width == rhs.width &&
-           lhs.signed_view == rhs.signed_view &&
-           lhs.limbs == rhs.limbs;
-}
-
-inline bool sameOperandForDebug(const Operand& lhs, const Operand& rhs) {
-    if (lhs.kind != rhs.kind ||
-        lhs.node != rhs.node ||
-        lhs.text != rhs.text ||
-        lhs.signed_view != rhs.signed_view ||
-        !sameValueType(lhs.type, rhs.type)) {
-        return false;
-    }
-    if (lhs.kind == OperandKind::Literal && !sameConstant(lhs.constant, rhs.constant)) return false;
-    return true;
 }
 
 inline int operandAssignedWidth(const Program& program, const Operand& operand, const std::vector<int>& assigned) {
@@ -1009,7 +848,8 @@ inline std::vector<int> analyzeDemandWidths(MutableProgram& graph,
     return demand;
 }
 
-inline Operand resizeOperandForUse(Program& program, Operand operand, int width) {
+inline Operand resizeOperandForUse(MutableProgram& graph, Operand operand, int width) {
+    const auto& program = graph.program();
     if (operand.kind == OperandKind::Symbol) {
         if (const Signal* signal = program.findSignal(operand.node)) operand.type = signal->type;
     }
@@ -1026,10 +866,10 @@ inline Operand resizeOperandForUse(Program& program, Operand operand, int width)
     }
     if (operand.kind != OperandKind::Symbol) return operand;
     return current > width
-        ? appendTruncTemp(program, std::move(operand), width)
+        ? appendTruncTemp(graph, std::move(operand), width)
         : ((operand.signed_view || operand.constant.signed_view)
-               ? appendSExtTemp(program, std::move(operand), width)
-               : appendZExtTemp(program, std::move(operand), width));
+               ? appendSExtTemp(graph, std::move(operand), width)
+               : appendZExtTemp(graph, std::move(operand), width));
 }
 
 inline void narrowOperationResult(Operation& op, int width) {
@@ -1045,8 +885,7 @@ inline void narrowOperationResult(Operation& op, int width) {
 }
 
 inline bool rewriteNarrowedLogicalShrToSlice(Operation& op,
-                                             int width,
-                                             const Program& program) {
+                                             int width) {
     if (op.kind != OperationKind::Binary || op.op != OpCode::Shr ||
         op.operands.size() < 2) {
         return false;
@@ -1063,16 +902,15 @@ inline bool rewriteNarrowedLogicalShrToSlice(Operation& op,
     if (width <= 0 || lhs_width <= 0 || lo < 0 || lo + width > lhs_width) {
         return false;
     }
-    // The caller has narrowed the signal, but the driver still has its old
-    // result type. Keep the slice result type consistent with its bit range.
     ValueType slice_type = op.type;
     slice_type.width = width;
     setSlice(op, lhs, lo, width, slice_type,
-             "narrowed logical right shift into slice", program);
+             "narrowed logical right shift into slice");
     return true;
 }
 
-inline bool normalizeOperationOperands(Operation& op, Program& program, const std::vector<int>& assigned) {
+inline bool normalizeOperationOperands(Operation& op, MutableProgram& graph, const std::vector<int>& assigned) {
+    const auto& program = graph.program();
     int out_width = widthOf(op.type);
     auto assigned_operand = [&](std::size_t index) {
         return index < op.operands.size() ? operandAssignedWidth(program, op.operands[index], assigned) : out_width;
@@ -1081,15 +919,15 @@ inline bool normalizeOperationOperands(Operation& op, Program& program, const st
     auto normalize_operand = [&](std::size_t index, int width) {
         if (index >= op.operands.size()) return;
         Operand before = op.operands[index];
-        op.operands[index] = resizeOperandForUse(program, std::move(op.operands[index]), width);
-        if (!sameOperandForDebug(before, op.operands[index])) changed = true;
+        op.operands[index] = resizeOperandForUse(graph, std::move(op.operands[index]), width);
+        if (!identicalOperand(before, op.operands[index])) changed = true;
     };
     auto refresh_symbol_type = [&](Operand& operand) {
         if (operand.kind != OperandKind::Symbol) return;
         if (const Signal* signal = program.findSignal(operand.node)) {
             ValueType before = operand.type;
             operand.type = signal->type;
-            if (!sameValueType(before, operand.type)) changed = true;
+            if (!sameType(before, operand.type)) changed = true;
         }
     };
 
@@ -1155,10 +993,7 @@ inline bool normalizeOperationOperands(Operation& op, Program& program, const st
         }
     }
     if (changed) {
-        finishDebug(op,
-                    "normalized operand widths by comprehensive BEIR width optimization",
-                    program,
-                    inheritedLocs(op));
+        op.debug.reason = "normalized operand widths by comprehensive BEIR width optimization";
     }
     return changed;
 }
@@ -1167,9 +1002,8 @@ inline bool applyComprehensiveWidths(MutableProgram& graph,
                                      const std::vector<NodeId>& order,
                                      const std::vector<int>& assigned,
                                      const std::vector<int>& demand) {
-    Program& program = graph.program();
+    const auto& program = graph.program();
     std::size_t original_count = program.signals.size();
-    program.signals.reserve(original_count * 3 + 8);
     bool changed = false;
 
     // A known-zero high bit can be the sign bit of a later signed use.
@@ -1186,33 +1020,24 @@ inline bool applyComprehensiveWidths(MutableProgram& graph,
 
     for (NodeId id : order) {
         if (id >= original_count || preserve_sign[id]) continue;
-        Signal& signal = program.signal(id);
+        const auto& signal = program.signal(id);
         if (!signal.driver || signal.type.isArray() || graph.isObservable(signal)) continue;
         int old_width = widthOf(signal.type);
         int assigned_width = id < assigned.size() && assigned[id] > 0 ? assigned[id] : old_width;
         int demand_width = id < demand.size() && demand[id] > 0 ? demand[id] : assigned_width;
         int target = std::max(1, std::min(old_width, std::min(assigned_width, demand_width)));
         if (target >= old_width || !narrowableOperation(*signal.driver)) continue;
-        signal.type.width = target;
-        if (!rewriteNarrowedLogicalShrToSlice(*signal.driver, target, program)) {
-            narrowOperationResult(*signal.driver, target);
-        }
-        signal.debug = signal.driver->debug = generatedDebug(
-            "narrowed signal by comprehensive BEIR width optimization",
-            signal.driver->operands,
-            &program,
-            inheritedLocs(*signal.driver));
-        signal.driver->source_locs = signal.driver->debug.source_locs;
-        changed = true;
+        changed |= graph.editDriver(id, [&](Operation& op) {
+            if (!rewriteNarrowedLogicalShrToSlice(op, target)) narrowOperationResult(op, target);
+            op.debug.reason = "narrowed signal by comprehensive BEIR width optimization";
+            return true;
+        });
     }
 
-    for (std::size_t index = 0; index < original_count; ++index) {
-        Signal& signal = program.signals[index];
-        if (!signal.driver) continue;
-        std::size_t before = program.signals.size();
-        bool signal_changed = normalizeOperationOperands(*signal.driver, program, assigned);
-        if (signal_changed) signal.debug = signal.driver->debug;
-        if (program.signals.size() != before || signal_changed) changed = true;
+    for (NodeId id = 0; id < original_count; ++id) {
+        changed |= graph.editWithTemps(id, [&](Operation& op) {
+            return normalizeOperationOperands(op, graph, assigned);
+        });
     }
 
     return changed;
@@ -1224,29 +1049,22 @@ inline bool simplifyWidthOperations(MutableProgram& graph) {
     using namespace width_detail;
 
     graph.ensureValueFacts();
-    Program& program = graph.program();
+    const auto& program = graph.program();
     std::size_t original_count = program.signals.size();
-    program.signals.reserve(original_count * 4 + 8);
 
     bool changed = false;
-    for (std::size_t index = 0; index < original_count; ++index) {
-        Signal& signal = program.signals[index];
-        if (!signal.driver || !signal.value.valid) continue;
-        bool signal_changed = simplifyWidthOperation(*signal.driver, program);
-        if (signal_changed) signal.debug = signal.driver->debug;
-        changed = changed || signal_changed;
+    for (NodeId id = 0; id < original_count; ++id) {
+        if (!program.signal(id).value.valid) continue;
+        changed |= graph.editWithTemps(id, [&](Operation& op) {
+            return simplifyWidthOperation(op, graph);
+        });
     }
-    if (changed) {
-        graph.markValueFactsDirty();
-        return true;
-    }
+    if (changed) return true;
 
-    const std::vector<NodeId> order = topologicalOrder(program);
+    const auto& order = graph.topologicalOrder();
     const std::vector<int> assigned = analyzeAssignedWidths(program, order);
     const std::vector<int> demand = analyzeDemandWidths(graph, order, assigned);
-    changed = applyComprehensiveWidths(graph, order, assigned, demand);
-    if (changed) graph.markValueFactsDirty();
-    return changed;
+    return applyComprehensiveWidths(graph, order, assigned, demand);
 }
 
 } // namespace pred::beir::opt

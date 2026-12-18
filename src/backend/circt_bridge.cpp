@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -131,6 +132,53 @@ public:
         return out.str();
     }
 
+    // CIRCT renames and combines SSA values. Its SV exporter retains the
+    // original input.mlir line numbers, including lists of fused locations.
+    void collectAliases(const std::string& mlir, Result& result) const {
+        std::istringstream input(mlir);
+        std::vector<NodeId> owner{beir::kInvalidNodeId};
+        std::string line, token;
+        while (std::getline(input, line)) {
+            std::istringstream fields(line);
+            fields >> token;
+            auto found = ssa_nodes_.find(token);
+            owner.push_back(found == ssa_nodes_.end() ? beir::kInvalidNodeId : found->second);
+        }
+        std::istringstream sv(result.verilog);
+        std::string name;
+        while (std::getline(sv, line)) {
+            auto pos = line.find_first_not_of(" \t");
+            if (pos == std::string::npos) continue;
+            if (line.compare(pos, 5, "wire ") == 0 || line.compare(pos, 4, "reg ") == 0) {
+                pos = line.find_first_not_of(" \t", pos + 4);
+                while (pos < line.size() && line[pos] == '[') {
+                    auto end = line.find(']', pos);
+                    if (end == std::string::npos) break;
+                    pos = line.find_first_not_of(" \t", end + 1);
+                }
+                if (pos < line.size()) name = line.substr(pos, line.find_first_of(" \t;=[", pos) - pos);
+            }
+            if (name.empty()) continue;
+            auto at = line.find("input.mlir:");
+            if (at != std::string::npos) {
+                at += sizeof("input.mlir:") - 1;
+                while (at < line.size()) {
+                    size_t number = 0;
+                    auto parsed = std::from_chars(line.data() + at, line.data() + line.size(), number);
+                    if (parsed.ec != std::errc{}) break;
+                    if (number < owner.size() && owner[number] != beir::kInvalidNodeId) {
+                        auto &names = result.aliases[owner[number]];
+                        if (names.empty() || names.back() != name) names.push_back(name);
+                    }
+                    at = line.find(", :", at);
+                    if (at == std::string::npos) break;
+                    at += 3;
+                }
+            }
+            if (line.find(';') != std::string::npos) name.clear();
+        }
+    }
+
     std::string moduleBody(const std::string& exported) const {
         const std::string module = exportedModule(exported);
         const std::size_t header_end = module.find(");");
@@ -177,6 +225,8 @@ private:
     std::unordered_map<NodeId, std::vector<ScalarValue>> arrays_;
     std::unordered_set<NodeId> lowering_;
     unsigned temporary_ = 0;
+    NodeId current_node_ = beir::kInvalidNodeId;
+    std::unordered_map<std::string, NodeId> ssa_nodes_;
 
     static void appendPort(std::ostream& out, bool& first, const char* direction,
                            const std::string& name, int width) {
@@ -249,6 +299,8 @@ private:
     std::string named(std::string name) {
         name = sanitize(std::move(name));
         while (!ssa_names_.insert(name).second) name += "_";
+        if (program_.sources && current_node_ != beir::kInvalidNodeId)
+            ssa_nodes_.emplace("%" + name, current_node_);
         return "%" + name;
     }
     std::string fresh() { return named("t" + std::to_string(temporary_++)); }
@@ -783,7 +835,9 @@ private:
         if (!lowering_.insert(signal.id).second)
             throw std::runtime_error("CIRCT bridge found a cyclic BEIR dependency at '" + signal.name + "'");
         try {
+            auto parent = std::exchange(current_node_, signal.id);
             values_[signal.id] = lowerOperation(op, out);
+            current_node_ = parent;
             lowering_.erase(signal.id);
         } catch (...) {
             lowering_.erase(signal.id);
@@ -881,7 +935,8 @@ static Result emitSystemVerilogImpl(const beir::Program& program,
         const auto input = directory / "input.mlir";
         const auto output = directory / "output.txt";
         const auto error = directory / "circt.stderr";
-        writeFile(input, lowerer.lower());
+        const auto mlir = lowerer.lower();
+        writeFile(input, mlir);
         // Preserve the widths chosen by BEOPT. comb-int-range-narrowing can
         // truncate the carry of x + 9 to seven bits for an eight-bit input
         // (coverage/capture_edges, x = 119), even on identical MLIR.
@@ -903,6 +958,7 @@ static Result emitSystemVerilogImpl(const beir::Program& program,
         } else {
             const std::string exported = readFile(output);
             result.verilog = module_body ? lowerer.moduleBody(exported) : lowerer.moduleVerilog(exported);
+            if (program.sources) lowerer.collectAliases(mlir, result);
         }
         result.input_mlir_path = input.string();
         result.optimized_mlir_path = output.string();

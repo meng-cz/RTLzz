@@ -25,6 +25,10 @@ struct RtlDebugSignal {
     std::optional<DebugLoc> decl_loc;
     std::vector<DebugLoc> primary_locs;
     std::vector<DebugLoc> related_locs;
+    // Original definitions merged or bypassed by backend rewrites.
+    std::vector<DebugLoc> origin_locs;
+    std::string rtl_port_name;
+    std::vector<std::string> rtl_aliases;
     std::vector<std::string> messages;
     std::vector<RtlDebugDerivedNode> derived_nodes;
     std::vector<std::string> derived_names;
@@ -42,6 +46,8 @@ std::string emitSystemVerilogBody(
     const std::vector<std::pair<std::string, std::string>>& port_bindings);
 std::vector<RtlDebugSignal> collectDebugSignals(const beir::Program& program,
                                                 const std::string& rtl_text);
+std::string formatDebugReport(const beir::Program& program,
+                              const std::vector<RtlDebugSignal>& signals);
 std::string emitDebugReport(const beir::Program& program,
                             const std::string& rtl_text);
 

@@ -4,8 +4,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <queue>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,87 +53,6 @@ inline Operand literalOperandFromFacts(const ValueFacts& facts,
     return operand;
 }
 
-inline std::vector<NodeId> topologicalOrder(const Program& program) {
-    std::vector<std::vector<NodeId>> users(program.signals.size());
-    std::vector<std::size_t> indegree(program.signals.size(), 0);
-    for (const auto& signal : program.signals) {
-        if (signal.id >= program.signals.size()) {
-            throw std::runtime_error("BEIR constant folding requires dense NodeId indices");
-        }
-        if (!signal.driver) continue;
-        for (const auto& operand : signal.driver->operands) {
-            if (operand.kind != OperandKind::Symbol) continue;
-            if (operand.node >= program.signals.size() || !program.findSignal(operand.node)) {
-                throw std::runtime_error("BEIR constant folding found dependency on unknown node");
-            }
-            users[operand.node].push_back(signal.id);
-            ++indegree[signal.id];
-        }
-    }
-
-    std::queue<NodeId> ready;
-    for (const auto& signal : program.signals) {
-        if (indegree[signal.id] == 0) ready.push(signal.id);
-    }
-
-    std::vector<NodeId> order;
-    while (!ready.empty()) {
-        NodeId id = ready.front();
-        ready.pop();
-        order.push_back(id);
-        for (NodeId user : users[id]) {
-            if (--indegree[user] == 0) ready.push(user);
-        }
-    }
-    if (order.size() != program.signals.size()) {
-        throw std::runtime_error("BEIR constant folding requires an acyclic signal dependency graph");
-    }
-    return order;
-}
-
-inline void refreshGeneratedDebug(Operation& op,
-                                  const std::string& reason,
-                                  const Program& program) {
-    std::vector<DebugLoc> source_locs = op.source_locs;
-    source_locs.insert(source_locs.end(), op.debug.source_locs.begin(), op.debug.source_locs.end());
-    DebugInfo previous_debug = op.debug;
-    op.debug.origin = DebugOrigin::Generated;
-    addDebugInfoLocs(op.debug, previous_debug);
-    addDebugLocs(op.debug, source_locs);
-    addDebugMessage(op.debug, reason);
-    op.debug.reason = reason;
-    op.debug.derived_nodes.clear();
-    op.debug.derived_names.clear();
-    for (const auto& operand : op.operands) {
-        if (operand.kind == OperandKind::Symbol && operand.node != kInvalidNodeId) {
-            op.debug.derived_nodes.push_back(operand.node);
-        } else if (!operand.text.empty()) {
-            op.debug.derived_names.push_back(operand.text);
-        }
-    }
-    addOperandDebugLocs(op.debug, program, op.operands);
-    op.source_locs = op.debug.source_locs;
-}
-
-inline void setAssign(Operation& op,
-                      Operand operand,
-                      const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    op.kind = OperationKind::Assign;
-    op.op = OpCode::None;
-    op.operands.clear();
-    op.signed_truncation = false;
-    op.operands.push_back(std::move(operand));
-    op.type = type;
-    op.to_width = 0;
-    op.hi = -1;
-    op.lo = -1;
-    op.bit = -1;
-    op.times = 0;
-    refreshGeneratedDebug(op, reason, program);
-}
-
 inline bool canFoldResult(OperationKind kind) {
     return kind != OperationKind::PortRead &&
            kind != OperationKind::Lookup &&
@@ -153,11 +70,11 @@ inline bool propagateConstantOperands(Operation& op, const Program& program) {
         operand = literalOperandFromFacts(source->value, operand.type, operand.signed_view);
         changed = true;
     }
-    if (changed) refreshGeneratedDebug(op, "propagated constant operands", program);
+    if (changed) op.debug.reason = "propagated constant operands";
     return changed;
 }
 
-inline bool foldConstantResult(Operation& op, const Program& program, const ValueFacts& facts) {
+inline bool foldConstantResult(Operation& op, const ValueFacts& facts) {
     if (!facts.valid || !facts.constant || !canFoldResult(op.kind)) return false;
 
     const int width = widthOf(op.type);
@@ -171,8 +88,7 @@ inline bool foldConstantResult(Operation& op, const Program& program, const Valu
     setAssign(op,
               literalOperandFromFacts(facts, op.type),
               op.type,
-              "constant folded by BEIR constant propagation",
-              program);
+              "constant folded by BEIR constant propagation");
     return true;
 }
 
@@ -183,19 +99,12 @@ inline bool foldConstants(MutableProgram& graph) {
 
     graph.ensureValueFacts();
     bool changed = false;
-    const std::vector<NodeId> order = topologicalOrder(graph.program());
-
-    for (NodeId id : order) {
-        Signal& signal = graph.program().signal(id);
-        if (!signal.driver) continue;
-
-        bool signal_changed = propagateConstantOperands(*signal.driver, graph.program());
-        signal_changed = foldConstantResult(*signal.driver, graph.program(), signal.value) || signal_changed;
-        if (signal_changed) signal.debug = signal.driver->debug;
-        changed = signal_changed || changed;
+    for (NodeId id : graph.topologicalOrder()) {
+        changed |= graph.editDriver(id, [&](Operation& op) {
+            bool propagated = propagateConstantOperands(op, graph.program());
+            return foldConstantResult(op, graph.program().signal(id).value) || propagated;
+        });
     }
-
-    if (changed) graph.markValueFactsDirty();
     return changed;
 }
 

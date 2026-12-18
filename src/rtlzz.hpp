@@ -67,6 +67,7 @@ enum class RtlDebugMode {
     None,
     Structured,
     Text,
+    TextAndStructured,
 };
 
 struct SourceLoc {
@@ -93,6 +94,10 @@ struct RtlSignalDebugInfo {
     std::optional<SourceLoc> decl_loc;
     std::vector<SourceLoc> primary_locs;
     std::vector<SourceLoc> related_locs;
+    // Original definitions merged or bypassed by backend rewrites.
+    std::vector<SourceLoc> origin_locs;
+    std::string rtl_port_name;
+    std::vector<std::string> rtl_aliases;
     std::vector<std::string> messages;
     std::vector<RtlDerivedSignalDebugInfo> derived_signals;
     std::vector<std::string> derived_names;
@@ -192,10 +197,10 @@ struct CompileOptions {
 
 struct CompileResult {
     std::vector<std::string> output_codelines;
-    // Populated only when CompileOptions::rtl_debug == RtlDebugMode::Text.
+    // Populated in Text and TextAndStructured modes.
     std::string debug_text;
     std::vector<std::string> debug_codelines;
-    // Populated only when CompileOptions::rtl_debug == RtlDebugMode::Structured.
+    // Populated in Structured and TextAndStructured modes.
     std::vector<RtlSignalDebugInfo> debug_signals;
     // Populated on failed compilations when the pipeline has a debug snapshot.
     std::string error_debug_text;
