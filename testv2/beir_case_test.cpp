@@ -104,6 +104,28 @@ static void addCarryConstantPropagation() {
     CHECK(graph.program().signal(result.node).driver->kind == OperationKind::Assign);
 }
 
+static void algebraicSimplification() {
+    Program program;
+    auto a = signal(program, "a", 1);
+    auto b = signal(program, "b", 1);
+    auto root = caseNode(program,
+                         {a, literal(5, 8), literal(1, 1), literal(7, 8),
+                          b, literal(9, 8), literal(11, 8)}, 8);
+    MutableProgram graph(program);
+    CHECK(simplifyAlgebraicIdentities(graph));
+    const Operation& simplified = *graph.program().signal(root.node).driver;
+    CHECK(simplified.kind == OperationKind::Case);
+    CHECK(caseBranchCount(simplified) == 1);
+    CHECK(simplified.operands.back().constant.toU64() == 7);
+
+    Program identical;
+    auto condition = signal(identical, "condition", 1);
+    auto same = caseNode(identical, {condition, literal(3, 8), literal(3, 8)}, 8);
+    MutableProgram identical_graph(identical);
+    CHECK(simplifyAlgebraicIdentities(identical_graph));
+    CHECK(identical_graph.program().signal(same.node).driver->kind == OperationKind::Assign);
+}
+
 static void binaryRtlOperandWidths() {
     Program program;
     program.function_name = "binary_operand_widths";
@@ -134,28 +156,6 @@ static void binaryRtlOperandWidths() {
     CHECK(rtl.find("$unsigned(64'($unsigned(lhs))) + $unsigned(64'($unsigned(rhs)))") != std::string::npos);
     CHECK(rtl.find("$unsigned(64'($unsigned(rhs))) - $unsigned(64'($unsigned(lhs)))") != std::string::npos);
     CHECK(rtl.find("$unsigned(64'($signed(lhs))) + $unsigned(64'($unsigned(rhs)))") != std::string::npos);
-}
-
-static void algebraicSimplification() {
-    Program program;
-    auto a = signal(program, "a", 1);
-    auto b = signal(program, "b", 1);
-    auto root = caseNode(program,
-                         {a, literal(5, 8), literal(1, 1), literal(7, 8),
-                          b, literal(9, 8), literal(11, 8)}, 8);
-    MutableProgram graph(program);
-    CHECK(simplifyAlgebraicIdentities(graph));
-    const Operation& simplified = *graph.program().signal(root.node).driver;
-    CHECK(simplified.kind == OperationKind::Case);
-    CHECK(caseBranchCount(simplified) == 1);
-    CHECK(simplified.operands.back().constant.toU64() == 7);
-
-    Program identical;
-    auto condition = signal(identical, "condition", 1);
-    auto same = caseNode(identical, {condition, literal(3, 8), literal(3, 8)}, 8);
-    MutableProgram identical_graph(identical);
-    CHECK(simplifyAlgebraicIdentities(identical_graph));
-    CHECK(identical_graph.program().signal(same.node).driver->kind == OperationKind::Assign);
 }
 
 static void widthPropagation() {
@@ -389,8 +389,8 @@ int main() {
     valueFacts();
     constantPropagation();
     addCarryConstantPropagation();
-    binaryRtlOperandWidths();
     algebraicSimplification();
+    binaryRtlOperandWidths();
     widthPropagation();
     knownBitsEqualityWidth();
     circtBridgeEmission();
