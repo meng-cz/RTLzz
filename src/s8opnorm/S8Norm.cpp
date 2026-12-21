@@ -948,20 +948,18 @@ Value normalizeBinary(Context& ctx,
     case S7BinaryOp::Le:
     case S7BinaryOp::Gt:
     case S7BinaryOp::Ge: {
-        if ((op.binary_op == S7BinaryOp::Eq || op.binary_op == S7BinaryOp::Ne) &&
-            (lhs.signed_view || rhs.signed_view)) {
-            rejectSignedView("equality comparison", op.debug_loc);
-        }
+        const bool equality = op.binary_op == S7BinaryOp::Eq || op.binary_op == S7BinaryOp::Ne;
         // A comparison has a single signedness in both RTL backends. Preserve
         // the unsigned operand's high bit by giving it a zero sign bit before
         // comparing it with a signed view. castTo extends each source separately.
-        const bool signed_cmp = lhs.signed_view || rhs.signed_view;
+        const bool signed_cmp = !equality && (lhs.signed_view || rhs.signed_view);
         const int width = std::max(lhs.type.width + (signed_cmp && !lhs.signed_view),
                                    rhs.type.width + (signed_cmp && !rhs.signed_view));
         S8Type cmp_type{S8TypeKind::Int, width};
         auto l = castTo(ctx, lhs, cmp_type, out, op.debug_loc).operand;
         auto r = castTo(ctx, rhs, cmp_type, out, op.debug_loc).operand;
         l.signed_view = r.signed_view = signed_cmp;
+        if (equality) l.literal.is_signed = r.literal.is_signed = false;
         S8OpKind kind = S8OpKind::Eq;
         if (op.binary_op == S7BinaryOp::Ne) kind = S8OpKind::Ne;
         else if (op.binary_op == S7BinaryOp::Lt) kind = S8OpKind::Lt;
