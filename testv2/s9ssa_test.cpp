@@ -411,6 +411,69 @@ static void lookupWriteLowersToElementMuxes() {
     CHECK(debug.find("Trunc<4>(0x7<u8>)") != std::string::npos);
 }
 
+static void constantLookupPreservesOtherElements() {
+    using namespace s8opnorm;
+    S8NormProgram program;
+    auto& fn = program.top;
+    fn.name = "constant_lookup";
+    fn.entry = fn.exit = 0;
+    for (int i = 0; i < 2; ++i) {
+        fn.symbols.push_back(symbol(i, "arr" + std::to_string(i), intType(8), S8SymbolRole::Port));
+        fn.ports.push_back(S8Port{i, ParamDirection::Output, ParamPassingKind::MutableRef});
+    }
+    fn.symbols.push_back(symbol(2, "product", intType(4), S8SymbolRole::Local));
+    fn.symbols.push_back(symbol(3, "readback", intType(8), S8SymbolRole::Local));
+
+    S8BasicBlock block;
+    block.id = 0;
+    block.terminator = exitTerm();
+    S8Stmt mul;
+    mul.kind = S8StmtKind::Op;
+    mul.target = 2;
+    mul.op.kind = S8OpKind::Mul;
+    mul.op.result_width = 4;
+    mul.op.operands = {lit(1, intType(2), true), lit(1, intType(2), true)};
+    S8Stmt write;
+    write.kind = S8StmtKind::LookupWrite;
+    write.lookup_index = var(2, intType(4));
+    write.lookup_value = lit(7, intType(8));
+    write.lookup_elements = {var(0, intType(8)), var(1, intType(8))};
+    write.lookup_write_targets = {0, 1};
+    S8Stmt read;
+    read.kind = S8StmtKind::Lookup;
+    read.target = 3;
+    read.lookup_index = write.lookup_index;
+    read.lookup_elements = write.lookup_elements;
+    block.stmts = {mul, write, read};
+    fn.blocks.push_back(block);
+
+    // Two initial values, the product, one write and a readback.
+    s9ssa::SSAOptions options;
+    options.max_values = 5;
+    auto result = s9ssa::buildSSA(program, options);
+    CHECK(result.ok());
+    const auto& top = result.program->top;
+    CHECK(top.ports[0].initial_value == top.ports[0].final_value);
+    const auto& stmts = top.blocks[0].stmts;
+    CHECK(stmts.size() == 3);
+    CHECK(stmts[0].op.operands[0].signed_view);
+    CHECK(stmts[1].kind == s9ssa::S9StmtKind::Assign);
+    CHECK(stmts[1].target == top.ports[1].final_value);
+    CHECK(stmts[2].kind == s9ssa::S9StmtKind::Assign);
+    CHECK(stmts[2].value.value == stmts[1].target);
+
+    // A negative factor must not be interpreted as an unsigned address.
+    auto& ops = fn.blocks[0].stmts;
+    ops[0].op.operands[0] = lit(3, intType(2), true);
+    auto negative = s9ssa::buildSSA(program);
+    CHECK(negative.ok() && negative.summaries[0].lowered_lookupwrites == 2);
+    // A known address cannot discard a non-identity fallback.
+    ops[1].lookup_index = lit(0, intType(4));
+    ops[1].lookup_elements[1] = var(0, intType(8));
+    auto nested = s9ssa::buildSSA(program);
+    CHECK(nested.ok() && nested.summaries[0].lowered_lookupwrites == 2);
+}
+
 static void lookupWriteImplicitOldElementReadBeforeDefinitionIsRejected() {
     s8opnorm::S8NormProgram program;
     auto& fn = program.top;
@@ -475,6 +538,7 @@ int main() {
     localMissingIncomingIsRejected();
     explicitReadBeforeDefinitionIsRejected();
     lookupWriteLowersToElementMuxes();
+    constantLookupPreservesOtherElements();
     lookupWriteImplicitOldElementReadBeforeDefinitionIsRejected();
     sourceExplicitReadBeforeDefinitionIsRejectedAtS9();
     sourceDynamicWriteImplicitReadBeforeDefinitionIsRejectedAtS9();
