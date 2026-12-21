@@ -524,14 +524,14 @@ PipelineResult compile(const PipelineConfig& config) {
         s7.program.reset();
 
         report_frontend_stage("s9ssa");
-        s9 = s9ssa::buildSSA(*s8.program);
+        s9 = s9ssa::buildSSA(*s8.program, config.ssa_options);
         if (!s9.ok()) return errorResult("s9ssa", stageError(s9.error), stageContext(s9.error), current_debug_text);
         if (!s9.program) return errorResult("s9ssa", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s9]() { return "latest successful stage: s9ssa\n" + s9ssa::debugPrint(*s9.program, s9.summaries); };
         s8.program.reset();
 
         report_frontend_stage("s10predicate");
-        s10 = s10predicate::lowerPredicates(*s9.program);
+        s10 = s10predicate::lowerPredicates(*s9.program, config.predicate_options);
         if (!s10.ok()) return errorResult("s10predicate", stageError(s10.error), stageContext(s10.error), current_debug_text);
         if (!s10.program) return errorResult("s10predicate", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s10]() { return "latest successful stage: s10predicate\n" + s10predicate::debugPrint(*s10.program, s10.summaries); };
