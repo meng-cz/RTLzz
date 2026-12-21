@@ -57,6 +57,10 @@ Int<8> helper(Int<8> x) {
     return x ^ Int<8>(5);
 }
 
+constexpr int shift_count(int size) {
+    return size > 4 ? 3 : 2;
+}
+
 #pragma input_port a
 Int<8> a;
 #pragma input_port b
@@ -76,6 +80,8 @@ void hls_main() {
     bool zero_flag = bool{};
     Int<8> field = pair.lo;
     Int<8> call_value = helper(field);
+    int constant_call = shift_count(5);
+    int runtime_call = shift_count(sel);
     Int<8> indexed = (&pair.lo)[0];
     out_value = flag ? call_value : indexed;
 }
@@ -264,6 +270,13 @@ int main() {
     CHECK(call->kind == pred::v2::ExprKind::Call);
     CHECK(call->callee.find("helper") != std::string::npos);
     CHECK(call->args.size() == 1);
+
+    auto constant_call = buildRequired(context, collector.vars.at("constant_call"));
+    CHECK(constant_call->kind == pred::v2::ExprKind::Literal);
+    CHECK(constant_call->literal_value == "3" && constant_call->type.width == 32);
+    auto runtime_call = buildRequired(context, collector.vars.at("runtime_call"));
+    CHECK(runtime_call->kind == pred::v2::ExprKind::Call);
+    CHECK(runtime_call->callee.find("shift_count") != std::string::npos);
 
     auto indexed = buildRequired(context, collector.vars.at("indexed"));
     CHECK(containsKind(indexed, pred::v2::ExprKind::ArrayAccess) ||
