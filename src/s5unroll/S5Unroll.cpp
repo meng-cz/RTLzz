@@ -383,6 +383,14 @@ void compactReachable(FunctionCFG& fn) {
     fn.entry = remapTarget(id_map, fn.entry);
     fn.exit = remapTarget(id_map, fn.exit);
     for (auto& block : fn.blocks) remapTerminator(block->terminator, id_map);
+    fn.loop_regions.erase(
+        std::remove_if(fn.loop_regions.begin(), fn.loop_regions.end(),
+                       [&](const LoopRegion& region) {
+                           const BlockId entry = region.condition_kind == LoopConditionKind::PostTest
+                               ? region.body : region.condition_prelude;
+                           return !reachable.count(entry);
+                       }),
+        fn.loop_regions.end());
     for (auto& region : fn.loop_regions) {
         region.init = remapTarget(id_map, region.init);
         region.condition = remapTarget(id_map, region.condition);
@@ -751,7 +759,8 @@ std::uint64_t advanceInduction(std::uint64_t value,
 
 std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
                                         const LoopRegion& region,
-                                        const UnrollOptions& options) {
+                                        const UnrollOptions& options,
+                                        bool may_depend_on_parent) {
     const auto& header = *fn.blocks[static_cast<std::size_t>(region.condition)];
     const auto& prelude = *fn.blocks[static_cast<std::size_t>(region.condition_prelude)];
     if (header.terminator.kind != TermKind::Branch) {
@@ -857,7 +866,10 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
             var_on_lhs = false;
         }
     }
-    if (var < 0) fail("Cannot statically analyze loop: condition has no variable/constant pair");
+    if (var < 0) {
+        if (may_depend_on_parent) return std::nullopt;
+        fail("Cannot statically analyze loop: condition has no variable/constant pair");
+    }
     if (!var_on_lhs) {
         switch (cmp) {
         case BinaryOp::Lt: cmp = BinaryOp::Gt; break;
@@ -891,7 +903,10 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
             found_init = true;
         }
     }
-    if (!found_init) fail("Cannot statically analyze loop: missing constant induction init");
+    if (!found_init) {
+        if (may_depend_on_parent) return std::nullopt;
+        fail("Cannot statically analyze loop: missing constant induction init");
+    }
     if (!isIntegerType(init.type)) {
         fail("Cannot statically analyze loop: induction variable is not an integer type");
     }
@@ -1430,6 +1445,43 @@ void rewriteBlockForIteration(BasicBlock& clone,
                                                  iteration_value);
 }
 
+void cloneNestedLoops(FunctionCFG& fn,
+                      const LoopRegion& region,
+                      const std::vector<std::unordered_map<BlockId, BlockId>>& body_maps) {
+    std::vector<LoopRegion> nested;
+    LoopRegionId next_id = 0;
+    for (const auto& candidate : fn.loop_regions) {
+        next_id = std::max(next_id, candidate.id + 1);
+        if (candidate.id != region.id &&
+            hasLoop(*fn.blocks[static_cast<std::size_t>(candidate.body)], region.id)) {
+            nested.push_back(candidate);
+        }
+    }
+    if (nested.empty()) return;
+
+    for (const auto& map : body_maps) {
+        std::unordered_map<LoopRegionId, LoopRegionId> ids;
+        for (const auto& child : nested) {
+            if (!map.count(child.body)) continue;
+            LoopRegion clone = child;
+            clone.id = next_id++;
+            clone.init = remapTarget(map, child.init);
+            clone.condition = remapTarget(map, child.condition);
+            clone.condition_prelude = remapTarget(map, child.condition_prelude);
+            clone.body = remapTarget(map, child.body);
+            clone.exit = remapTarget(map, child.exit);
+            ids.emplace(child.id, clone.id);
+            fn.loop_regions.push_back(clone);
+        }
+        for (const auto& [_, cloned] : map) {
+            for (auto& id : fn.blocks[static_cast<std::size_t>(cloned)]->loop_stack) {
+                auto found = ids.find(id);
+                if (found != ids.end()) id = found->second;
+            }
+        }
+    }
+}
+
 int unrollForLoop(FunctionCFG& fn,
                   const LoopRegion& region,
                   const LoopAnalysis& analysis,
@@ -1489,6 +1541,8 @@ int unrollForLoop(FunctionCFG& fn,
             fail("Unrolled CFG exceeds max_total_cloned_blocks");
         }
     }
+
+    cloneNestedLoops(fn, region, body_maps);
 
     if (has_break && !analysis.values.empty()) {
         enable_symbol = createLoopEnableSymbol(fn, region);
@@ -1580,32 +1634,39 @@ void unrollFunction(FunctionCFG& fn,
                 // Expand inner loops first, siblings in source order.
                 return depth(a) == depth(b) ? a.id > b.id : depth(a) < depth(b);
             });
-        LoopRegion region = *region_it;
-        ErrorContextGuard guard("s5unroll", DebugLoc{},
-                                "unrolling loop " + std::to_string(region.id) +
-                                    " in function " + fn.name);
-        if (!options.allow_while &&
-            region.condition_kind == LoopConditionKind::PostTest) {
-            fail("do-while loops are not allowed by unroll options");
+        for (;;) {
+            const LoopRegion region = *region_it;
+            ErrorContextGuard guard("s5unroll", DebugLoc{},
+                                    "unrolling loop " + std::to_string(region.id) +
+                                        " in function " + fn.name);
+            if (!options.allow_while &&
+                region.condition_kind == LoopConditionKind::PostTest) {
+                fail("do-while loops are not allowed by unroll options");
+            }
+            rejectUnsupportedLoopControls(fn, region);
+            auto parents = parentLoopStack(fn, region);
+            auto analysis = analyzeLoop(fn, region, options, !parents.empty());
+            if (!analysis) {
+                // Specialize the enclosing induction value before retrying the child.
+                region_it = std::find_if(fn.loop_regions.begin(), fn.loop_regions.end(),
+                                         [&](const LoopRegion& parent) {
+                                             return parent.id == parents.back();
+                                         });
+                if (region_it == fn.loop_regions.end()) fail("Missing enclosing loop region");
+                continue;
+            }
+            const int cloned = unrollForLoop(fn, region, *analysis, options);
+            summaries.push_back(UnrollSummary{fn.name, region.id, region.condition_kind,
+                                              static_cast<int>(analysis->values.size()), cloned});
+            fn.loop_regions.erase(
+                std::remove_if(fn.loop_regions.begin(), fn.loop_regions.end(),
+                               [&](const LoopRegion& candidate) {
+                                   return candidate.id == region.id;
+                               }),
+                fn.loop_regions.end());
+            compactReachable(fn);
+            break;
         }
-        rejectUnsupportedLoopControls(fn, region);
-        auto analysis = analyzeLoop(fn, region, options);
-        if (!analysis) fail("Cannot statically analyze loop");
-        int cloned = unrollForLoop(fn, region, *analysis, options);
-        UnrollSummary summary;
-        summary.function_name = fn.name;
-        summary.loop_id = region.id;
-        summary.condition_kind = region.condition_kind;
-        summary.iterations = static_cast<int>(analysis->values.size());
-        summary.cloned_blocks = cloned;
-        summaries.push_back(summary);
-        fn.loop_regions.erase(
-            std::remove_if(fn.loop_regions.begin(), fn.loop_regions.end(),
-                           [&](const LoopRegion& candidate) {
-                               return candidate.id == region.id;
-                           }),
-            fn.loop_regions.end());
-        compactReachable(fn);
     }
     fn.loop_regions.clear();
     for (auto& block : fn.blocks) block->loop_stack.clear();
