@@ -1,7 +1,7 @@
 #pragma once
 
 #include "backend/beir.hpp"
-#include "backend/beopt_width.hpp"
+#include "logic/CnfSolver.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -52,30 +52,8 @@ inline Context guardedContext(Operand guard, bool when_true) {
     return context;
 }
 
-inline bool sameValueType(const ValueType& lhs, const ValueType& rhs) {
-    return lhs.width == rhs.width && lhs.array_dims == rhs.array_dims;
-}
-
-inline bool sameConstant(const Operand::Constant& lhs, const Operand::Constant& rhs) {
-    return lhs.width == rhs.width &&
-           lhs.signed_view == rhs.signed_view &&
-           lhs.limbs == rhs.limbs;
-}
-
-inline bool sameOperand(const Operand& lhs, const Operand& rhs) {
-    if (lhs.kind != rhs.kind ||
-        lhs.node != rhs.node ||
-        lhs.text != rhs.text ||
-        lhs.signed_view != rhs.signed_view ||
-        !sameValueType(lhs.type, rhs.type)) {
-        return false;
-    }
-    if (lhs.kind == OperandKind::Literal && !sameConstant(lhs.constant, rhs.constant)) return false;
-    return true;
-}
-
 inline bool samePredicate(const Predicate& lhs, const Predicate& rhs) {
-    return lhs.when_true == rhs.when_true && sameOperand(lhs.guard, rhs.guard);
+    return lhs.when_true == rhs.when_true && identicalOperand(lhs.guard, rhs.guard);
 }
 
 inline bool operandLess(const Operand& lhs, const Operand& rhs) {
@@ -94,7 +72,7 @@ inline bool operandLess(const Operand& lhs, const Operand& rhs) {
 }
 
 inline bool predicateLess(const Predicate& lhs, const Predicate& rhs) {
-    if (!sameOperand(lhs.guard, rhs.guard)) return operandLess(lhs.guard, rhs.guard);
+    if (!identicalOperand(lhs.guard, rhs.guard)) return operandLess(lhs.guard, rhs.guard);
     return lhs.when_true < rhs.when_true;
 }
 
@@ -159,13 +137,6 @@ inline Context branchContext(const Context& parent, const Operand& guard, bool w
     return result;
 }
 
-inline const Operation* symbolDriver(const Operand& operand, const Program& program) {
-    if (operand.kind != OperandKind::Symbol) return nullptr;
-    const Signal* signal = program.findSignal(operand.node);
-    if (!signal || !signal->driver) return nullptr;
-    return &*signal->driver;
-}
-
 // Queries prove relations in an exact Boolean abstraction. Unmodelled atoms
 // are independent, while equalities of one selector to different constants are
 // treated as mutually exclusive. Standalone queries reset their cache; the
@@ -187,6 +158,9 @@ struct PredicateLimits {
     std::size_t max_partial_nodes_per_candidate = 1024;
     std::size_t max_partial_proofs_per_candidate = 4096;
     std::size_t max_total_partial_proofs = 65536;
+    // Small cones can still have exponentially many SAT branches. A proof
+    // that exhausts this per-polarity budget must leave the mux intact.
+    std::size_t max_sat_search_nodes = 4096;
 };
 
 inline Proof asProof(ProofOutcome outcome) {
@@ -216,7 +190,7 @@ class PredicateRelations {
     };
     struct OperandEqual {
         bool operator()(const Operand& lhs, const Operand& rhs) const {
-            return sameOperand(lhs, rhs);
+            return identicalOperand(lhs, rhs);
         }
     };
     struct SelectorKey {
@@ -235,8 +209,8 @@ class PredicateRelations {
     };
     struct SelectorEqual {
         bool operator()(const SelectorKey& lhs, const SelectorKey& rhs) const {
-            return sameOperand(lhs.selector, rhs.selector) &&
-                   sameConstant(lhs.literal, rhs.literal);
+            return identicalOperand(lhs.selector, rhs.selector) &&
+                   identicalConstant(lhs.literal, rhs.literal);
         }
     };
     std::unordered_map<Operand, int, OperandHash, OperandEqual> formula_cache_;
@@ -258,9 +232,9 @@ class PredicateRelations {
             formula_cache_.emplace(value, formula);
             return formula;
         }
-        const auto* op = symbolDriver(value, program_);
+        const auto* op = program_.driverOf(value);
         if (op && op->kind == OperationKind::Assign && op->operands.size() == 1 &&
-            sameValueType(op->type, op->operands[0].type)) {
+            sameType(op->type, op->operands[0].type)) {
             formula = build(op->operands[0]);
             formula_cache_.emplace(value, formula);
             return formula;
@@ -289,7 +263,7 @@ class PredicateRelations {
             if (left.kind == OperandKind::Literal) std::swap(left, right);
             // Equal-width unsigned comparisons avoid extension/truncation ambiguity.
             if (right.kind == OperandKind::Literal && !left.type.isArray() &&
-                sameValueType(left.type, right.type) && !left.signed_view &&
+                sameType(left.type, right.type) && !left.signed_view &&
                 !right.signed_view && !right.constant.signed_view &&
                 right.constant.width == right.type.width && right.type.width > 0) {
                 right.constant.limbs.resize(static_cast<std::size_t>((right.type.width + 63) / 64), 0);
@@ -327,100 +301,14 @@ class PredicateRelations {
         return formula;
     }
     class SatSolver {
-        std::vector<std::vector<int>> clauses_;
-        std::vector<std::vector<std::size_t>> occurrences_;
-        std::vector<int> unit_literals_;
-        std::vector<int8_t> assigned_;
-        std::vector<int> trail_;
-        std::size_t propagation_cursor_ = 0;
+        logic::CnfSolver solver_;
         std::unordered_map<int, int> formula_var_;
-        int atom_base_ = 0;
         bool limit_exceeded_ = false;
-
-        void clause(std::initializer_list<int> literals) {
-            clauses_.emplace_back(literals);
-            if (literals.size() == 1) unit_literals_.push_back(*literals.begin());
-            const std::size_t clause_id = clauses_.size() - 1;
-            for (int literal : literals)
-                occurrences_[static_cast<std::size_t>(literal > 0 ? literal : -literal)]
-                    .push_back(clause_id);
-        }
-        bool assign(int literal) {
-            const auto variable = static_cast<std::size_t>(literal > 0 ? literal : -literal);
-            const int8_t value = literal > 0 ? 1 : 0;
-            if (assigned_[variable] != -1) return assigned_[variable] == value;
-            assigned_[variable] = value;
-            trail_.push_back(literal);
-            return true;
-        }
-        void undo(std::size_t mark) {
-            while (trail_.size() > mark) {
-                const int literal = trail_.back();
-                assigned_[static_cast<std::size_t>(literal > 0 ? literal : -literal)] = -1;
-                trail_.pop_back();
-            }
-            propagation_cursor_ = mark;
-        }
-        bool propagate() {
-            while (propagation_cursor_ < trail_.size()) {
-                const int assigned_literal = trail_[propagation_cursor_++];
-                const auto variable = static_cast<std::size_t>(assigned_literal > 0
-                                                                    ? assigned_literal : -assigned_literal);
-                for (std::size_t clause_id : occurrences_[variable]) {
-                    const auto& clause = clauses_[clause_id];
-                    bool satisfied = false;
-                    int unassigned = 0;
-                    int last = 0;
-                    for (int literal : clause) {
-                        const int8_t value = assigned_[static_cast<std::size_t>(literal > 0 ? literal : -literal)];
-                        if (value == -1) { ++unassigned; last = literal; }
-                        else if ((value == 1) == (literal > 0)) { satisfied = true; break; }
-                    }
-                    if (satisfied) continue;
-                    if (!unassigned) return false;
-                    if (unassigned == 1) {
-                        if (!assign(last)) return false;
-                    }
-                }
-            }
-            return true;
-        }
-        bool search() {
-            if (!propagate()) return false;
-            int choice = 0;
-            std::size_t shortest = static_cast<std::size_t>(-1);
-            for (const auto& clause : clauses_) {
-                bool satisfied = false;
-                std::size_t remaining = 0;
-                int candidate = 0;
-                for (int literal : clause) {
-                    const int variable = literal > 0 ? literal : -literal;
-                    const int8_t value = assigned_[static_cast<std::size_t>(variable)];
-                    if (value == -1) {
-                        ++remaining;
-                        if (!candidate || variable > atom_base_) candidate = variable;
-                    } else if ((value == 1) == (literal > 0)) {
-                        satisfied = true;
-                        break;
-                    }
-                }
-                if (!satisfied && remaining < shortest) {
-                    shortest = remaining;
-                    choice = candidate;
-                }
-            }
-            if (!choice) return true;
-            const std::size_t mark = trail_.size();
-            if (assign(choice) && search()) return true;
-            undo(mark);
-            if (assign(-choice) && search()) return true;
-            undo(mark);
-            return false;
-        }
+        std::size_t search_limit_;
     public:
         SatSolver(const std::vector<Formula>& formulas, const std::vector<Atom>& atoms,
                   const std::vector<std::pair<int, bool>>& facts, int goal,
-                  PredicateLimits limits) {
+                  PredicateLimits limits) : search_limit_(limits.max_sat_search_nodes) {
             // Snapshot formula caches may contain other queries. Encode only
             // nodes reachable from this query's assumptions and goal.
             std::unordered_set<int> seen;
@@ -442,7 +330,7 @@ class PredicateRelations {
             formula_var_.reserve(selected.size());
             for (std::size_t i = 0; i < selected.size(); ++i)
                 formula_var_.emplace(selected[i], static_cast<int>(i + 1));
-            atom_base_ = static_cast<int>(selected.size());
+            const int atom_base = static_cast<int>(selected.size());
             std::vector<std::size_t> selected_atoms;
             for (int id : selected) {
                 const Formula& f = formulas[static_cast<std::size_t>(id)];
@@ -458,40 +346,28 @@ class PredicateRelations {
             std::unordered_map<std::size_t, int> atom_var;
             atom_var.reserve(selected_atoms.size());
             for (std::size_t i = 0; i < selected_atoms.size(); ++i)
-                atom_var.emplace(selected_atoms[i], atom_base_ + static_cast<int>(i) + 1);
-            assigned_.assign(selected.size() + selected_atoms.size() + 1, -1);
-            occurrences_.resize(assigned_.size());
+                atom_var.emplace(selected_atoms[i], atom_base + static_cast<int>(i) + 1);
+            solver_ = logic::CnfSolver(selected.size() + selected_atoms.size(), atom_base);
             for (int id : selected) {
                 const int variable = formula_var_.at(id);
                 const Formula& f = formulas[static_cast<std::size_t>(id)];
                 switch (f.kind) {
-                case 0: clause({f.a ? variable : -variable}); break;
+                case 0: solver_.clause({f.a ? variable : -variable}); break;
                 case 1: {
                     const int atom = atom_var.at(static_cast<std::size_t>(f.a));
-                    clause({-variable, atom});
-                    clause({variable, -atom});
+                    solver_.clause({-variable, atom});
+                    solver_.clause({variable, -atom});
                     break;
                 }
-                case 2: {
-                    const int child = formula_var_.at(f.a);
-                    clause({-variable, -child});
-                    clause({variable, child});
+                case 2:
+                    solver_.logicalNot(variable, formula_var_.at(f.a));
                     break;
-                }
-                case 3: {
-                    const int left = formula_var_.at(f.a), right = formula_var_.at(f.b);
-                    clause({-variable, left});
-                    clause({-variable, right});
-                    clause({variable, -left, -right});
+                case 3:
+                    solver_.logicalAnd(variable, formula_var_.at(f.a), formula_var_.at(f.b));
                     break;
-                }
-                default: {
-                    const int left = formula_var_.at(f.a), right = formula_var_.at(f.b);
-                    clause({variable, -left});
-                    clause({variable, -right});
-                    clause({-variable, left, right});
+                default:
+                    solver_.logicalOr(variable, formula_var_.at(f.a), formula_var_.at(f.b));
                     break;
-                }
                 }
             }
             for (std::size_t i = 0; i < selected_atoms.size(); ++i) {
@@ -500,27 +376,21 @@ class PredicateRelations {
                 for (std::size_t j = 0; j < i; ++j) {
                     const Atom& previous = atoms[selected_atoms[j]];
                     if (previous.selector &&
-                        sameOperand(*current.selector, *previous.selector) &&
-                        !sameConstant(current.literal->constant, previous.literal->constant))
-                        clause({-atom_var.at(selected_atoms[i]), -atom_var.at(selected_atoms[j])});
+                        identicalOperand(*current.selector, *previous.selector) &&
+                        !identicalConstant(current.literal->constant, previous.literal->constant))
+                        solver_.clause({-atom_var.at(selected_atoms[i]), -atom_var.at(selected_atoms[j])});
                 }
             }
         }
         std::optional<bool> satisfiable(const std::vector<std::pair<int, bool>>& facts,
                                         int goal, bool goal_value) {
             if (limit_exceeded_) return std::nullopt;
-            for (int literal : unit_literals_)
-                if (!assign(literal)) { undo(0); return false; }
+            std::vector<int> assumptions;
+            assumptions.reserve(facts.size() + 1);
             for (const auto& fact : facts)
-                if (!assign(fact.second ? formula_var_.at(fact.first) : -formula_var_.at(fact.first))) {
-                    undo(0); return false;
-                }
-            if (!assign(goal_value ? formula_var_.at(goal) : -formula_var_.at(goal))) {
-                undo(0); return false;
-            }
-            const bool result = search();
-            undo(0);
-            return result;
+                assumptions.push_back(fact.second ? formula_var_.at(fact.first) : -formula_var_.at(fact.first));
+            assumptions.push_back(goal_value ? formula_var_.at(goal) : -formula_var_.at(goal));
+            return solver_.satisfiable(assumptions, search_limit_);
         }
     };
     void resetQuery() {
@@ -603,43 +473,6 @@ inline bool onlyNeededInBranch(const std::vector<Context>& contexts,
         if (!contextImpliesBranch(context, guard, when_true, program)) return false;
     }
     return true;
-}
-
-inline void setAssign(Operation& op,
-                      Operand operand,
-                      const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> source_locs = op.source_locs;
-    source_locs.insert(source_locs.end(), op.debug.source_locs.begin(), op.debug.source_locs.end());
-    DebugInfo previous_debug = op.debug;
-    op.kind = OperationKind::Assign;
-    op.op = OpCode::None;
-    op.operands.clear();
-    op.signed_truncation = false;
-    op.operands.push_back(std::move(operand));
-    op.type = type;
-    op.to_width = 0;
-    op.hi = -1;
-    op.lo = -1;
-    op.bit = -1;
-    op.times = 0;
-    op.debug.origin = DebugOrigin::Generated;
-    addDebugInfoLocs(op.debug, previous_debug);
-    addDebugLocs(op.debug, source_locs);
-    addDebugMessage(op.debug, reason);
-    op.debug.reason = reason;
-    op.debug.derived_nodes.clear();
-    op.debug.derived_names.clear();
-    for (const auto& operand_ref : op.operands) {
-        if (operand_ref.kind == OperandKind::Symbol && operand_ref.node != kInvalidNodeId) {
-            op.debug.derived_nodes.push_back(operand_ref.node);
-        } else if (!operand_ref.text.empty()) {
-            op.debug.derived_names.push_back(operand_ref.text);
-        }
-    }
-    addOperandDebugLocs(op.debug, program, op.operands);
-    op.source_locs = op.debug.source_locs;
 }
 
 inline void pushSymbolContext(const Operand& operand,
@@ -789,9 +622,9 @@ class PredicateSupport {
             support.insert(found->second.begin(), found->second.end());
             return;
         }
-        const Operation* op = symbolDriver(value, program_);
+        const Operation* op = program_.driverOf(value);
         if (op && op->kind == OperationKind::Assign && op->operands.size() == 1 &&
-            sameValueType(op->type, op->operands[0].type)) {
+            sameType(op->type, op->operands[0].type)) {
             const auto& child = of(op->operands[0]);
             support.insert(child.begin(), child.end());
         } else if (op && op->kind == OperationKind::Unary && op->op == OpCode::LogicNot &&
@@ -917,7 +750,7 @@ class SnapshotPredicateRelations {
     };
     struct KeyEqual {
         bool operator()(const Key& lhs, const Key& rhs) const {
-            return sameContext(lhs.context, rhs.context) && sameOperand(lhs.guard, rhs.guard);
+            return sameContext(lhs.context, rhs.context) && identicalOperand(lhs.guard, rhs.guard);
         }
     };
     PredicateRelations relations_;
@@ -955,9 +788,9 @@ class SnapshotPredicateRelations {
         if (found == index.end()) return std::nullopt;
         std::optional<bool> result;
         for (const auto& predicate : found->second) {
-            // Cheap identity check first; sameOperand is the collision-safe fallback.
+            // Cheap identity check first; identicalOperand is the collision-safe fallback.
             if (predicate.guard.kind != value.kind || predicate.guard.node != value.node ||
-                predicate.guard.text != value.text || !sameOperand(predicate.guard, value))
+                predicate.guard.text != value.text || !identicalOperand(predicate.guard, value))
                 continue;
             if (result && *result != predicate.when_true) return std::nullopt;
             result = predicate.when_true;
@@ -984,10 +817,10 @@ class SnapshotPredicateRelations {
                 structural_memo_[memoKey(context.fingerprint, value.node)] = *result ? 1 : 0;
             return result;
         }
-        const Operation* driver = symbolDriver(value, program_);
+        const Operation* driver = program_.driverOf(value);
         if (!driver) result = std::nullopt;
         else if (driver->kind == OperationKind::Assign && driver->operands.size() == 1 &&
-                 sameValueType(driver->type, driver->operands[0].type))
+                 sameType(driver->type, driver->operands[0].type))
             result = structuralTruth(context, driver->operands[0], depth + 1);
         else if (driver->kind == OperationKind::Unary && driver->op == OpCode::LogicNot &&
                  driver->operands.size() == 1) {
@@ -1111,7 +944,7 @@ private:
             guards_[id].changed = true;
             return id;
         }
-        const auto* driver = symbolDriver(value, program_);
+        const auto* driver = program_.driverOf(value);
         if (!driver) return id;
         const auto& op = *driver;
         const auto is_bool = [](const Operand& v) { return v.type.width == 1 && !v.type.isArray(); };
@@ -1150,41 +983,41 @@ private:
         value.constant.width = 1; value.constant.limbs = {truth ? 1u : 0u};
         return value;
     }
-    Operand positive(std::size_t id, Program& program) {
+    Operand positive(std::size_t id, MutableProgram& graph) {
         if (positive_[id]) return *positive_[id];
-        auto result = emit(id, program);
+        auto result = emit(id, graph);
         if (result.inverted) {
             Operation op;
             op.kind = OperationKind::Unary; op.op = OpCode::LogicNot;
             op.operands = {result.value};
-            result.value = width_detail::appendTemp(program, {1, {}}, std::move(op),
+            result.value = graph.appendTemp({1, {}}, std::move(op),
                                                     "copied simplified predicate inversion");
         }
         positive_[id] = result.value;
         return result.value;
     }
-    Result emit(std::size_t id, Program& program) {
+    Result emit(std::size_t id, MutableProgram& graph) {
         if (emitted_[id]) return *emitted_[id];
         const auto& node = guards_[id];
         Result result{node.value, false};
         switch (node.kind) {
         case Kind::Leaf: break;
         case Kind::Constant: result.value = constant(node.constant); break;
-        case Kind::Forward: result = emit(node.a, program); break;
+        case Kind::Forward: result = emit(node.a, graph); break;
         case Kind::Not:
-            result = emit(node.a, program);
+            result = emit(node.a, graph);
             if (result.value.kind == OperandKind::Literal)
                 result.value = constant(result.value.constant.isZero());
             else result.inverted = !result.inverted;
             break;
         case Kind::And: {
-            auto a = positive(node.a, program), b = positive(node.b, program);
-            if (sameOperand(a, b)) result.value = a;
+            auto a = positive(node.a, graph), b = positive(node.b, graph);
+            if (identicalOperand(a, b)) result.value = a;
             else {
                 Operation op;
                 op.kind = OperationKind::Binary; op.op = OpCode::BitAnd;
                 op.operands = {a, b};
-                result.value = width_detail::appendTemp(program, {1, {}}, std::move(op),
+                result.value = graph.appendTemp({1, {}}, std::move(op),
                                                         "copied simplified predicate AND");
             }
             break;
@@ -1204,8 +1037,8 @@ public:
         emitted_.resize(guards_.size()); positive_.resize(guards_.size());
         return root;
     }
-    Result materialize(std::size_t root, Program& program) {
-        return emit(root, program);
+    Result materialize(std::size_t root, MutableProgram& graph) {
+        return emit(root, graph);
     }
 };
 
@@ -1213,7 +1046,7 @@ public:
 
 inline bool sinkPredicates(MutableProgram& graph,
                            predicate_detail::PredicateLimits limits = {}) {
-    Program& program = graph.program();
+    const auto& program = graph.program();
     assert(predicate_detail::hasPredicateAigForm(program) &&
            "sinkPredicates requires normalized Boolean AIG connectives");
     // Virtual output observers: _out_x = ITE(wen_x, wdata_x, 0).
@@ -1257,23 +1090,12 @@ inline bool sinkPredicates(MutableProgram& graph,
             if (en != outputs.end()) pair(entry.second, en->second);
         }
     }
-    // Preserve operand positions, including multiple uses by the same ITE.
-    struct Use { NodeId consumer; std::size_t operand; };
-    std::vector<std::vector<Use>> users(program.signals.size());
-    for (const auto& signal : program.signals) {
-        if (!signal.driver) continue;
-        for (std::size_t i = 0; i < signal.driver->operands.size(); ++i) {
-            const auto& operand = signal.driver->operands[i];
-            if (operand.kind == OperandKind::Symbol && operand.node < users.size())
-                users[operand.node].push_back({signal.id, i});
-        }
-    }
     // Share formula construction while the graph is unchanged. Avoid the
     // fingerprint-only structural truth memo used by the old demand analysis.
     std::optional<predicate_detail::PredicateRelations> relations;
     relations.emplace(program, true, limits);
     bool changed = false;
-    const auto order = width_detail::topologicalOrder(program);
+    const auto& order = graph.topologicalOrder();
     std::vector<std::size_t> visited(program.signals.size(), 0);
     std::size_t candidate_count = 0, total_edges = 0, total_partial_proofs = 0;
     // Consumers first. Commit each proven rewrite before examining producers.
@@ -1300,13 +1122,13 @@ inline bool sinkPredicates(MutableProgram& graph,
                 predicate_detail::appendContext(boundaries,
                     predicate_detail::guardedContext(write_guard->second, true));
                 if (boundaries.size() > limits.max_contexts_per_candidate) { blocked = true; break; }
-            } else if (users[id].empty()) {
+            } else if (graph.uses(id).empty()) {
                 blocked = true;
                 break;
             }
             // Keep walking other uses: an unguarded shared output or use in
             // wen itself must prevent a globally unsafe rewrite.
-            for (const auto& use : users[id]) {
+            for (const auto& use : graph.uses(id)) {
                 if (edges >= limits.max_consumer_edges_per_candidate ||
                     total_edges >= limits.max_total_consumer_edges) {
                     blocked = true;
@@ -1347,21 +1169,35 @@ inline bool sinkPredicates(MutableProgram& graph,
             bool always_true = true, always_false = true;
             for (const auto& context : boundaries) {
                 const auto& boundary = context.predicates.front();
-                if (predicate_detail::sameOperand(boundary.guard, guard)) {
+                if (identicalOperand(boundary.guard, guard)) {
                     always_true &= boundary.when_true;
                     always_false &= !boundary.when_true;
                 } else {
-                    auto query = [&](bool truth) {
+                    // Share the reachable CNF when testing both polarities.
+                    // Charge both proofs just as for two separate queries.
+                    if (always_true && always_false &&
+                        (!partial || (limits.max_partial_proofs_per_candidate - partial_proofs >= 2 &&
+                                      limits.max_total_partial_proofs - total_partial_proofs >= 2))) {
                         if (partial) {
-                            if (partial_proofs >= limits.max_partial_proofs_per_candidate ||
-                                total_partial_proofs >= limits.max_total_partial_proofs) return false;
-                            ++partial_proofs; ++total_partial_proofs;
+                            partial_proofs += 2;
+                            total_partial_proofs += 2;
                         }
-                        return relations->impliesDetailed(context, {guard, truth}) ==
-                               predicate_detail::ProofOutcome::Proven;
-                    };
-                    if (always_true) always_true = query(true);
-                    if (always_false) always_false = query(false);
+                        const auto [yes, no] = relations->classifyDetailed(context, guard);
+                        always_true = yes == predicate_detail::ProofOutcome::Proven;
+                        always_false = no == predicate_detail::ProofOutcome::Proven;
+                    } else {
+                        auto query = [&](bool truth) {
+                            if (partial) {
+                                if (partial_proofs >= limits.max_partial_proofs_per_candidate ||
+                                    total_partial_proofs >= limits.max_total_partial_proofs) return false;
+                                ++partial_proofs; ++total_partial_proofs;
+                            }
+                            return relations->impliesDetailed(context, {guard, truth}) ==
+                                   predicate_detail::ProofOutcome::Proven;
+                        };
+                        if (always_true) always_true = query(true);
+                        if (always_false) always_false = query(false);
+                    }
                 }
                 if (!always_true && !always_false) return {};
             }
@@ -1370,52 +1206,34 @@ inline bool sinkPredicates(MutableProgram& graph,
             return {};
         };
         Operation replacement = original;
-        const std::size_t old_size = program.signals.size();
         if (auto truth = prove(original.operands[0], false)) {
-            predicate_detail::setAssign(replacement, original.operands[*truth ? 1 : 2], original.type,
-                                        "sank predicate guard and omitted unreachable branch", program);
+            setAssign(replacement, original.operands[*truth ? 1 : 2], original.type,
+                      "sank predicate guard and omitted unreachable branch");
         } else {
             const std::function<std::optional<bool>(const Operand&)> prove_subtree =
                 [&](const Operand& guard) { return prove(guard, true); };
             predicate_detail::PartialPredicatePlan plan(program, limits, prove_subtree);
             auto root = plan.build(original.operands[0]);
             if (!root) continue;
-            auto result = plan.materialize(*root, program);
+            auto result = plan.materialize(*root, graph);
             if (result.value.kind == OperandKind::Literal) {
                 const bool truth = !result.value.constant.isZero() != result.inverted;
-                predicate_detail::setAssign(replacement, original.operands[truth ? 1 : 2], original.type,
-                                            "partial AIG proofs eliminated ITE", program);
+                setAssign(replacement, original.operands[truth ? 1 : 2], original.type,
+                          "partial AIG proofs eliminated ITE");
             } else {
                 replacement.operands[0] = result.value;
                 if (result.inverted) std::swap(replacement.operands[1], replacement.operands[2]);
-                addDebugMessage(replacement.debug, "redirected ITE to simplified predicate copy");
+                replacement.debug.reason = "redirected ITE to simplified predicate copy";
             }
         }
-        // Appending Boolean nodes may relocate signals. Reacquire the ITE and
-        // update use edges; the original predicate cone is left entirely intact.
-        users.resize(program.signals.size()); visited.resize(program.signals.size());
-        for (const auto& operand : original.operands) {
-            if (operand.kind != OperandKind::Symbol) continue;
-            auto& uses = users[operand.node];
-            uses.erase(std::remove_if(uses.begin(), uses.end(),
-                        [&](const Use& use) { return use.consumer == id; }), uses.end());
-        }
-        program.signal(id).driver = std::move(replacement);
-        program.signal(id).debug = program.signal(id).driver->debug;
-        auto add_uses = [&](NodeId consumer) {
-            const auto& op = *program.signal(consumer).driver;
-            for (std::size_t i = 0; i < op.operands.size(); ++i)
-                if (op.operands[i].kind == OperandKind::Symbol)
-                    users[op.operands[i].node].push_back({consumer, i});
-        };
-        add_uses(id);
-        for (std::size_t node = old_size; node < program.signals.size(); ++node) add_uses(node);
+        const auto reason = replacement.debug.reason;
+        graph.replaceDriver(id, std::move(replacement), reason);
+        visited.resize(program.signals.size());
         changed = true;
         // The old formula cache describes a different graph. Never reuse it
         // after mutating a condition or one of its dependencies.
         relations.emplace(program, true, limits);
     }
-    if (changed) graph.markValueFactsDirty();
     return changed;
 }
 

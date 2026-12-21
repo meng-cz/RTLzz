@@ -8,18 +8,23 @@ The script:
   3. builds a Verilator C++ testbench around the generated RTL,
   4. compares RTL outputs against the C++ oracle for random inputs.
 
+With --lint-only, check port metadata and lint the RTL without building simulators.
 With --latency N, insert N internal register boundaries and send all cases in a
 single continuous simulation. Model external input-register Q updates after
 edges and output-register D captures before edges; compare transaction k at
 external cycle k+N+1, skip initial filling, and drain the final N+1 cycles.
-Without --latency, retain the single-case combinational comparison.
+With --exhaustive, stream the Cartesian product of the input ranges. The
+specified case count must match the complete domain. Otherwise combinational
+tests run one independent process per case.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+import itertools
 import json
+import math
 import re
 import random
 import signal
@@ -186,8 +191,11 @@ def source_global_port_types(source: Path) -> dict[str, str]:
 
 def cxx_scalar_type(t: dict[str, Any], source_type: str | None = None) -> str:
     if source_type:
-        if not source_type.startswith("std::array<") and not source_type.startswith("array<"):
-            return source_type
+        # Port metadata normalizes builtin integers to Int<N>. Preserve the
+        # actual C++ element type through every std::array dimension.
+        while source_type.startswith(("std::array<", "array<")):
+            source_type = split_top_level_commas(source_type.split("<", 1)[1][:-1])[0]
+        return source_type
     name = str(t.get("name", ""))
     if name == "bool":
         return "bool"
@@ -357,7 +365,44 @@ def random_inputs(program: dict[str, Any], rng: random.Random,
     return values
 
 
-def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path) -> list[str]:
+def exhaustive_inputs(program: dict[str, Any], ranges: dict[str, tuple[int, int]],
+                      cases: int) -> list[dict[str, int]]:
+    """Check cardinality before materializing any potentially wide input domain."""
+    domains = {}
+    count = 1
+    for port in program["ports"]:
+        if port["direction"] != "Input":
+            continue
+        for name in port["element_symbols"]:
+            lo, hi = ranges.get(name, (0, mask(type_width(port["type"]))))
+            count *= hi - lo + 1
+            domains[name] = range(lo, hi + 1)
+    if count != cases:
+        raise ValueError(f"--exhaustive requires --cases {count} for these input ranges")
+    return [dict(zip(domains, values)) for values in itertools.product(*domains.values())]
+
+
+def edge_inputs(program: dict[str, Any],
+                ranges: dict[str, tuple[int, int]]) -> list[dict[str, int]]:
+    """Exercise extrema, the sign boundary and asymmetric operands."""
+    rows = [{} for _ in range(6)]
+    index = 0
+    for port in program["ports"]:
+        if port["direction"] != "Input":
+            continue
+        width = type_width(port["type"])
+        sign = 1 << (width - 1)
+        for name in port["element_symbols"]:
+            lo, hi = ranges.get(name, (0, mask(width)))
+            pair = (hi, lo) if index % 2 else (lo, hi)
+            for row, value in zip(rows, (lo, hi, sign - 1, sign, *pair)):
+                row[name] = min(hi, max(lo, value))
+            index += 1
+    return rows
+
+
+def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path,
+                     stream: bool = False) -> list[str]:
     input_order: list[str] = []
     source_types = source_global_port_types(source)
     lines = [
@@ -369,6 +414,7 @@ def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path
         "#include <sstream>",
         "#include <vector>",
         f'#include "{source}"',
+        "#include <fixint.hpp>",
         "",
         "static std::vector<uint64_t> parse_words64(const char* text, int width) {",
         "  int nwords = (width + 63) / 64;",
@@ -428,6 +474,7 @@ def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path
         "  return os.str();",
         "}",
         "",
+        "static int evaluate(int argc, const char* const* argv) {" if stream else
         "int main(int argc, char** argv) {",
     ]
 
@@ -445,6 +492,13 @@ def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path
             arg_index += 1
 
     lines.insert(argc_check_index, f"  if (argc != {arg_index}) return 97;")
+    if stream:
+        # Match the fresh process used for a standalone combinational case.
+        for port in program["ports"]:
+            if port["direction"] == "Output":
+                for flat, _ in enumerate(port["element_symbols"]):
+                    expr = access_indices(port["name"], element_indices(port, flat))
+                    lines.append(f"  {expr} = {{}};")
     lines.append(f"  {top}();")
 
     for port in program["ports"]:
@@ -462,6 +516,23 @@ def generate_harness(source: Path, top: str, program: dict[str, Any], path: Path
         "  return 0;",
         "}",
     ]
+    if stream:
+        lines += [
+            "int main() {",
+            "  std::string line;",
+            "  std::size_t index = 0;",
+            "  while (std::getline(std::cin, line)) {",
+            "    std::istringstream in(line); std::string token;",
+            '    std::vector<std::string> row{"oracle"};',
+            "    while (in >> token) row.push_back(token);",
+            "    std::vector<const char*> args;",
+            "    for (const auto& value : row) args.push_back(value.c_str());",
+            '    std::cout << "case=" << index++ << "\\n";',
+            "    if (evaluate(args.size(), args.data())) return 97;",
+            "  }",
+            "  return 0;",
+            "}",
+        ]
     path.write_text("\n".join(lines) + "\n")
     return input_order
 
@@ -521,8 +592,16 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
                        r"\s*\((.*?)\);", text, re.S)
     if not header:
         raise RuntimeError(f"cannot find RTL port header for {top}")
+    # The emitters use literal ranges. Packed dimensions precede the name,
+    # unpacked dimensions follow it. CIRCT can share a packed type across names.
+    def dimensions(text: str) -> list[int]:
+        return [abs(int(a) - int(b)) + 1 for a, b in
+                re.findall(r"\[\s*(\d+)\s*:\s*(\d+)\s*\]", text)]
+
     actual: dict[str, list[str]] = {"Input": [], "Output": []}
+    shapes = {}
     direction = None
+    width = 1
     for declaration in header.group(1).split(","):
         explicit = re.match(r"\s*(input|output)\b", declaration)
         if explicit:
@@ -530,6 +609,9 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
         name = re.search(r"([A-Za-z_][A-Za-z0-9_$]*)\s*(?:\[[^]]+\]\s*)*$", declaration)
         if direction is None or not name:
             raise RuntimeError(f"unrecognized RTL port declaration: {declaration.strip()}")
+        if explicit:
+            width = math.prod(dimensions(declaration[:name.start(1)]))
+        shapes[name.group(1)] = (width, dimensions(declaration[name.end(1):]))
         actual[direction].append(name.group(1))
     names: dict[str, str] = {}
     for direction in actual:
@@ -539,6 +621,13 @@ def rtl_port_names(top: str, program: dict[str, Any], rtl_text: str) -> dict[str
         if len(expected) != len(actual[direction]):
             raise RuntimeError(f"RTL {direction} port count mismatch: expected {len(expected)}, got {len(actual[direction])}")
         names.update(zip(expected, actual[direction]))
+    for port in program["ports"]:
+        t = port["type"]
+        expected_shape = (type_width(t), t.get("array_dims", []))
+        actual_shape = shapes[names[port["name"]]]
+        if expected_shape != actual_shape:
+            raise RuntimeError(f"RTL port shape mismatch for {port['name']}: "
+                               f"expected {expected_shape}, got {actual_shape}")
     return names
 
 
@@ -710,15 +799,26 @@ def parse_stream_results(stdout: str, cases: int) -> list[dict[str, int]]:
     for line in stdout.splitlines():
         if line.startswith("case="):
             if int(line[len("case="):]) != len(results):
-                raise RuntimeError("streamed RTL case ordering mismatch")
+                raise RuntimeError("streamed case ordering mismatch")
             results.append({})
         elif line.strip():
             if not results:
-                raise RuntimeError("streamed RTL output before first case")
+                raise RuntimeError("streamed output before first case")
             results[-1].update(parse_key_values(line))
     if len(results) != cases:
-        raise RuntimeError(f"streamed RTL returned {len(results)} cases, expected {cases}")
+        raise RuntimeError(f"stream returned {len(results)} cases, expected {cases}")
     return results
+
+
+def check_pipeline_metadata(program: dict[str, Any], latency: int | None, clock: str) -> None:
+    """Verify the requested timing independently of the generated testbench."""
+    pipeline = program.get("pipeline", {})
+    depth = latency or 0
+    if pipeline.get("register_stages", 0) != depth:
+        raise RuntimeError(f"expected {depth} pipeline stages, got {pipeline}")
+    if depth and (pipeline.get("external_capture_cycles") != depth + 1 or
+                  pipeline.get("clock_name") != clock):
+        raise RuntimeError(f"expected {depth + 1} external cycles on {clock}, got {pipeline}")
 
 
 def build_verilator(verilator: str, top: str, rtl: Path, harness: Path, work: Path) -> Path:
@@ -738,14 +838,7 @@ def build_verilator(verilator: str, top: str, rtl: Path, harness: Path, work: Pa
         "-CFLAGS",
         "-std=c++20",
     ]
-    try:
-        run(cmd, cwd=ROOT)
-    except subprocess.CalledProcessError as exc:
-        if exc.stdout:
-            print(exc.stdout, file=sys.stderr, end="")
-        if exc.stderr:
-            print(exc.stderr, file=sys.stderr, end="")
-        raise
+    run(cmd, cwd=ROOT)
     exe = mdir / verilator_class_name(top)
     if not exe.exists():
         raise FileNotFoundError(f"Verilator executable not found: {exe}")
@@ -763,6 +856,11 @@ def main() -> int:
         help="insert N internal register boundaries and verify continuous inputs at N+1 external cycles; 0 tests combinational boundary timing",
     )
     ap.add_argument("--clock-name", default="clk")
+    inputs = ap.add_mutually_exclusive_group()
+    inputs.add_argument("--edge-cases", action="store_true",
+                        help="use the first six cases for boundary inputs")
+    inputs.add_argument("--exhaustive", action="store_true",
+                        help="enumerate all input combinations, requiring the exact --cases count")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--cxx", default=default_cxx())
     ap.add_argument("--verilator", default=shutil.which("verilator") or "verilator")
@@ -779,6 +877,8 @@ def main() -> int:
         metavar="NAME=MIN:MAX",
         help="constrain a raw input element; may be repeated and overrides the manifest",
     )
+    ap.add_argument("--lint-only", action="store_true",
+                    help="validate port metadata and run Verilator lint without simulation")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     if args.latency is not None and args.latency < 0:
@@ -809,19 +909,35 @@ def main() -> int:
             rtl_args.append("--circt")
         run(rtl_args, cwd=ROOT)
         program = json.loads(portmeta.read_text())
+        check_pipeline_metadata(program, args.latency, args.clock_name)
         write_guards = write_data_guards(program)
         resolved_top = program.get("function", args.top)
+        port_names = rtl_port_names(resolved_top, program, rtl.read_text())
+        if args.lint_only:
+            run([args.verilator, "--lint-only", "--sv", "--top-module",
+                 sanitize_identifier(resolved_top), str(rtl)], cwd=work)
+            print(f"PASS port metadata and RTL lint for {source}")
+            return 0
         try:
             input_config = args.input_config.resolve() if args.input_config else None
             input_ranges = manifest_input_ranges(input_config, source)
             for name, limits in args.input_range:
                 input_ranges[name] = limits
             validate_input_ranges(program, input_ranges)
+            if args.exhaustive:
+                input_cases = exhaustive_inputs(program, input_ranges, args.cases)
+            else:
+                rng = random.Random(args.seed)
+                input_cases = edge_inputs(program, input_ranges)[:args.cases] if args.edge_cases else []
+                input_cases.extend(random_inputs(program, rng, input_ranges)
+                                   for _ in range(args.cases - len(input_cases)))
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             ap.error(str(exc))
 
+        stream = args.latency is not None or args.exhaustive
         oracle_cpp = work / "oracle.cpp"
-        oracle_input_order = generate_harness(source, resolved_top, program, oracle_cpp)
+        oracle_input_order = generate_harness(
+            source, resolved_top, program, oracle_cpp, stream=stream)
         oracle_exe = work / "oracle"
         run([
             args.cxx, "-std=c++20", str(oracle_cpp),
@@ -831,57 +947,52 @@ def main() -> int:
 
         rtl_tb_cpp = work / "rtl_tb.cpp"
         rtl_input_order = generate_verilator_harness(
-            resolved_top, program, rtl_tb_cpp, stream=args.latency is not None,
-            port_names=rtl_port_names(resolved_top, program, rtl.read_text()))
+            resolved_top, program, rtl_tb_cpp, stream=stream,
+            port_names=port_names)
         if rtl_input_order != oracle_input_order:
             raise RuntimeError(
                 f"input order mismatch: rtl={rtl_input_order} oracle={oracle_input_order}"
             )
         rtl_exe = build_verilator(args.verilator, resolved_top, rtl, rtl_tb_cpp, work)
 
-        rng = random.Random(args.seed)
-        input_cases = [random_inputs(program, rng, input_ranges) for _ in range(args.cases)]
-        streamed_results = []
-        if args.latency is not None:
+        output_masks = {name: mask(type_width(port["type"])) for port in program["ports"]
+                        if port["direction"] == "Output" for name in port["element_symbols"]}
+        if not output_masks:
+            raise RuntimeError("no outputs to compare")
+        if stream:
             batch = "".join(" ".join(str(values[name]) for name in rtl_input_order) + "\n"
                             for values in input_cases)
-            result = subprocess.run([str(rtl_exe)], input=batch, text=True, capture_output=True, cwd=ROOT, check=True)
-            streamed_results = parse_stream_results(result.stdout, args.cases)
+
+            def simulate(exe: Path) -> list[dict[str, int]]:
+                result = subprocess.run([str(exe)], input=batch, text=True,
+                                        capture_output=True, cwd=ROOT, check=True)
+                return parse_stream_results(result.stdout, args.cases)
+
+            oracle_rows = simulate(oracle_exe)
+            rtl_rows = simulate(rtl_exe)
         for case, inputs in enumerate(input_cases):
-            argv = [str(inputs[name]) for name in rtl_input_order]
-            try:
-                oracle_run = run([str(oracle_exe)] + argv, cwd=ROOT)
-            except subprocess.CalledProcessError as exc:
-                if exc.returncode < 0:
-                    try:
-                        cause = signal.Signals(-exc.returncode).name
-                    except ValueError:
-                        cause = f"signal {-exc.returncode}"
-                else:
-                    cause = f"exit code {exc.returncode}"
-                print(
-                    f"C++ oracle failed before RTL comparison: case={case} cause={cause}",
-                    file=sys.stderr,
-                )
-                print(f"inputs={inputs}", file=sys.stderr)
-                if exc.stdout:
-                    print(exc.stdout, file=sys.stderr, end="")
-                if exc.stderr:
-                    print(exc.stderr, file=sys.stderr, end="")
-                return 1
-            expected = parse_key_values(oracle_run.stdout)
-            actual = streamed_results[case] if args.latency is not None else parse_key_values(run([str(rtl_exe)] + argv, cwd=ROOT).stdout)
+            if stream:
+                expected, actual = oracle_rows[case], rtl_rows[case]
+            else:
+                argv = [str(inputs[name]) for name in rtl_input_order]
+                try:
+                    expected = parse_key_values(run([str(oracle_exe)] + argv, cwd=ROOT).stdout)
+                except subprocess.CalledProcessError as exc:
+                    cause = signal.strsignal(-exc.returncode) if exc.returncode < 0 else f"exit code {exc.returncode}"
+                    print(f"C++ oracle failed before RTL comparison: case={case} cause={cause}",
+                          file=sys.stderr)
+                    print(f"inputs={inputs}", file=sys.stderr)
+                    raise
+                actual = parse_key_values(run([str(rtl_exe)] + argv, cwd=ROOT).stdout)
+            if expected.keys() != output_masks.keys() or actual.keys() != output_masks.keys():
+                raise RuntimeError(f"incomplete or unexpected outputs in case {case}")
             for name, exp in expected.items():
                 # Disabled write data is unobservable. Enable outputs themselves
                 # and all resetvalue outputs are still compared unconditionally.
                 if name in write_guards and expected[write_guards[name]] == 0:
                     continue
                 got = actual.get(name)
-                width = type_width(next(
-                    p["type"] for p in program["ports"]
-                    if name in p.get("element_symbols", [])
-                ))
-                exp &= mask(width)
+                exp &= output_masks[name]
                 if got != exp:
                     print(f"Mismatch case={case} output={name}: rtl={got} cpp={exp}", file=sys.stderr)
                     print(f"inputs={inputs}", file=sys.stderr)
@@ -892,8 +1003,16 @@ def main() -> int:
                     return 1
         backend = "CIRCT" if args.circt else "native"
         timing = f", {args.latency} internal stages / {args.latency + 1} external cycles" if args.latency is not None else ""
-        print(f"PASS {args.cases} RTL cases for {source} ({backend} backend{timing})")
+        mode = "exhaustive " if args.exhaustive else ""
+        print(f"PASS {args.cases} {mode}RTL cases for {source} ({backend} backend{timing})")
         return 0
+    except subprocess.CalledProcessError as exc:
+        print(f"command failed ({exc.returncode}): {exc.cmd}", file=sys.stderr)
+        if exc.stdout:
+            print(exc.stdout[-2000:], file=sys.stderr)
+        if exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        return 1
     finally:
         if args.keep:
             print(f"kept {work}")

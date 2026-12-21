@@ -318,6 +318,40 @@ static void oneBranchOutputWriteMergesWithInitialValue() {
     CHECK(debug.find("out initial=out_v0 final=out_v2") != std::string::npos);
 }
 
+static void sharedSuccessorsAndUnreachablePredecessor() {
+    auto program = baseProgram();
+    auto& fn = program.top;
+    fn.exit = 5;
+    fn.blocks.resize(7);
+    for (int i = 0; i < 7; ++i) fn.blocks[i].id = i;
+    fn.blocks[0].stmts.push_back(assign(3, var(0, intType(8))));
+    auto& term = fn.blocks[0].terminator;
+    term.kind = s8opnorm::S8TermKind::Switch;
+    term.switch_value = var(0, intType(8));
+    term.switch_targets = {{lit(1, intType(8)), 1}, {lit(2, intType(8)), 1},
+                           {lit(3, intType(8)), 2}};
+    term.default_target = 3;
+    for (int i : {1, 2, 3, 6}) fn.blocks[i].terminator = jump(4);
+    fn.blocks[1].stmts.push_back(assign(3, lit(9, intType(8))));
+    fn.blocks[4].terminator = jump(5);
+    fn.blocks[5].stmts.push_back(assign(2, var(3, intType(8))));
+    fn.blocks[5].terminator = exitTerm();
+    const auto result = s9ssa::buildSSA(program);
+    CHECK(result.ok());
+    const auto& blocks = result.program->top.blocks;
+    CHECK(!blocks[6].reachable);
+    CHECK(blocks[4].phis.size() == 1);
+    const auto& phi = blocks[4].phis.front();
+    CHECK(phi.base_symbol == 3);
+    CHECK(phi.incoming.size() == 3);
+    for (int i = 0; i < 3; ++i) CHECK(phi.incoming[i].pred == i + 1);
+    CHECK(phi.incoming[0].value == blocks[1].stmts.front().target);
+    CHECK(phi.incoming[1].value == blocks[0].stmts.front().target);
+    CHECK(phi.incoming[2].value == phi.incoming[1].value);
+    CHECK(blocks[5].stmts.front().value.value == phi.result);
+    CHECK(result.program->top.ports[2].final_value == blocks[5].stmts.front().target);
+}
+
 static void localMissingIncomingIsRejected() {
     auto program = branchProgram(false, true);
     auto result = s9ssa::buildSSA(program);
@@ -437,6 +471,7 @@ int main() {
     straightLineVersionsIncrement();
     ifElseCreatesPhi();
     oneBranchOutputWriteMergesWithInitialValue();
+    sharedSuccessorsAndUnreachablePredecessor();
     localMissingIncomingIsRejected();
     explicitReadBeforeDefinitionIsRejected();
     lookupWriteLowersToElementMuxes();

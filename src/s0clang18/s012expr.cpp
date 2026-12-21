@@ -406,7 +406,8 @@ ExprBuildResult buildCallExpr(const ExprBuildContext& context,
             for (const LambdaCapture& capture : lambda->captures) {
                 if (capture.kind == LambdaCaptureKind::This) continue;
                 if (isLambdaObjectType(capture.type)) continue;
-                auto arg = pred::v2::make_var(capture.source_name, capture.type);
+                auto arg = pred::v2::make_var(capture.snapshot_name.empty()
+                    ? capture.source_name : capture.snapshot_name, capture.type);
                 arg->debug_loc = capture.loc.valid() ? capture.loc : out->debug_loc;
                 out->args.push_back(std::move(arg));
             }
@@ -688,7 +689,11 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
         }
         pred::v2::TypeInfo target = exprType(context, expr, loc);
         if (built.expr->kind == pred::v2::ExprKind::Literal) {
-            if (built.expr->literal_value == "true") {
+            // Apply the conversion to the value as well as the type (e.g.
+            // bool b = 2, or narrowing a constant before widening it again).
+            if (auto converted = evaluateIntegerLiteralText(context, implicit)) {
+                built.expr->literal_value = *converted;
+            } else if (built.expr->literal_value == "true") {
                 built.expr->literal_value = "1";
             } else if (built.expr->literal_value == "false") {
                 built.expr->literal_value = "0";
@@ -754,9 +759,9 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
                                     loc);
             return result;
         }
-        result.expr = attachLoc(pred::v2::make_var(declName(decl_ref->getDecl()),
-                                                   exprType(context, expr, loc)),
-                                loc);
+        auto name = declName(decl_ref->getDecl());
+        if (context.lambdas) name = context.lambdas->localName(decl_ref->getDecl(), name);
+        result.expr = attachLoc(pred::v2::make_var(name, exprType(context, expr, loc)), loc);
         if (result.expr && isFileScopeVarDecl(decl_ref->getDecl())) {
             result.expr->global_port_name = declName(decl_ref->getDecl());
         }
@@ -873,8 +878,10 @@ ExprBuildResult buildExprImpl(const ExprBuildContext& context,
         ExprBuildResult result;
         auto out = std::make_shared<pred::v2::Expr>();
         out->kind = pred::v2::ExprKind::Call;
-        out->callee = typeLabel(exprType(context, expr, loc));
         out->type = exprType(context, expr, loc);
+        auto constructor_type = out->type;
+        constructor_type.is_const = false;
+        out->callee = typeLabel(constructor_type);
         out->debug_loc = loc;
         for (const clang::Expr* arg : construct->arguments()) {
             auto built = buildChild(context, arg);

@@ -22,6 +22,7 @@ enum class RtlDebugOutputKind {
     None,
     Structured,
     Text,
+    TextAndStructured,
 };
 
 struct PipelineConfig {

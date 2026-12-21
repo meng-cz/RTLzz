@@ -1,13 +1,13 @@
 #pragma once
 
 #include "backend/beopt_predicate.hpp"
-#include "backend/beopt_width.hpp"
 #include "backend/beopt_dce.hpp"
 
 #include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <set>
 #include <queue>
 #include <unordered_map>
@@ -67,9 +67,9 @@ class InputRelations {
     std::map<Edge, Edge> aliases_;
     struct DecoderFact { Operand selector; std::vector<std::uint64_t> value; bool equal; };
     std::map<Edge, DecoderFact> decoders_;
-    std::size_t decoder_revision_ = 0;
+    std::size_t relation_revision_ = 0;
 public:
-    std::size_t decoderRevision() const { return decoder_revision_; }
+    std::size_t relationRevision() const { return relation_revision_; }
     bool equalityDecoder(Edge edge) const {
         auto it = decoders_.find(edge & ~Edge{1});
         return it != decoders_.end() && (it->second.equal != bool(edge & 1));
@@ -81,7 +81,7 @@ public:
         auto q = decoders_.find(query & ~Edge{1});
         if (q == decoders_.end()) return {};
         const auto& a = decoders_.at(assumption & ~Edge{1});
-        if (!predicate_detail::sameOperand(a.selector, q->second.selector)) return {};
+        if (!identicalOperand(a.selector, q->second.selector)) return {};
         bool equal = a.value == q->second.value;
         return (q->second.equal ? equal : !equal) != bool(query & 1);
     }
@@ -92,6 +92,7 @@ public:
         operands_.push_back(operand); ids_.emplace(operand, id); return id;
     }
     void imply(Edge a, Edge b) {
+        ++relation_revision_;
         implications_.emplace(a, b);
         implications_.emplace(b ^ 1, a ^ 1); // Contrapositive.
     }
@@ -107,7 +108,7 @@ public:
     // widths and signed interpretation; mixed extensions remain opaque.
     struct Compare { Operand a, b; unsigned mask; };
     static std::optional<Compare> comparison(const Operand& value, const Program& program) {
-        const auto* op = predicate_detail::symbolDriver(value, program);
+        const auto* op = program.driverOf(value);
         if (!op || op->kind != OperationKind::Binary || op->operands.size()!=2) return {};
         unsigned mask;
         switch(op->op) {
@@ -118,7 +119,7 @@ public:
         }
         Operand a=op->operands[0], b=op->operands[1];
         if (a.type.isArray() || a.type.width<=0 ||
-            !predicate_detail::sameValueType(a.type,b.type) || a.signed_view!=b.signed_view)
+            !sameType(a.type,b.type) || a.signed_view!=b.signed_view)
             return {};
         for (const auto& v : {a,b}) if (v.kind==OperandKind::Literal &&
             (v.constant.width!=v.type.width || v.constant.signed_view!=v.signed_view)) return {};
@@ -134,8 +135,8 @@ public:
         auto add=[&](unsigned lhs,unsigned rhs) {
             result |= 1u << ((bool(a->mask&lhs)?2:0) | (bool(b->mask&rhs)?1:0));
         };
-        if (predicate_detail::sameOperand(a->a,b->a) && predicate_detail::sameOperand(a->b,b->b)) {
-            if (predicate_detail::sameOperand(a->a,a->b)) add(2,2);
+        if (identicalOperand(a->a,b->a) && identicalOperand(a->b,b->b)) {
+            if (identicalOperand(a->a,a->b)) add(2,2);
             else for (unsigned r : {1u,2u,4u}) add(r,r);
             return result;
         }
@@ -147,7 +148,7 @@ public:
             }
         };
         orient(*a); orient(*b);
-        if (!predicate_detail::sameOperand(a->a,b->a) || a->b.kind!=OperandKind::Literal ||
+        if (!identicalOperand(a->a,b->a) || a->b.kind!=OperandKind::Literal ||
             b->b.kind!=OperandKind::Literal || a->a.signed_view) return 15;
         auto limbs=[](Operand v) {
             v.constant.limbs.resize((v.type.width+63)/64,0);
@@ -163,7 +164,7 @@ public:
         return result;
     }
     void prove(const Program& program) {
-        ++decoder_revision_;
+        ++relation_revision_;
         decoders_.clear();
         for (std::size_t i = 0; i < operands_.size(); ++i) {
             auto c = comparison(operands_[i], program);
@@ -187,7 +188,7 @@ public:
                 if(found!=seen.end() && found->second<=depth) return;
                 seen[v]=depth;
                 if(depth==3) return;
-                if(const auto* op=predicate_detail::symbolDriver(v,program))
+                if(const auto* op=program.driverOf(v))
                     for(const auto& child:op->operands) visit(child,depth+1);
             };
             visit(operands_[i],0);
@@ -219,10 +220,10 @@ public:
                     formulas.push_back({kind,a,b}); return unsigned(formulas.size()-1);
                 };
                 if(v.kind==OperandKind::Literal) return add(1,!v.constant.isZero());
-                const auto* op=predicate_detail::symbolDriver(v,program);
+                const auto* op=program.driverOf(v);
                 if(op && depth<3) {
                     if(op->kind==OperationKind::Assign && op->operands.size()==1 &&
-                       predicate_detail::sameValueType(op->type,op->operands[0].type))
+                       sameType(op->type,op->operands[0].type))
                         return build(op->operands[0],depth+1);
                     if(op->kind==OperationKind::Unary && op->op==OpCode::LogicNot && op->operands.size()==1)
                         return add(2,build(op->operands[0],depth+1));
@@ -236,7 +237,7 @@ public:
                     }
                 }
                 unsigned k=0;
-                while(k<atoms.size() && !predicate_detail::sameOperand(atoms[k],v)) ++k;
+                while(k<atoms.size() && !identicalOperand(atoms[k],v)) ++k;
                 if(k==atoms.size()) atoms.push_back(v);
                 overflow |= atoms.size()>8;
                 return add(0,k);
@@ -283,8 +284,28 @@ class Dag {
     std::map<Operand, Edge, decltype(&predicate_detail::operandLess)> inputs_{
         &predicate_detail::operandLess};
     mutable std::vector<std::size_t> depths_{0};
-    mutable std::size_t decoder_revision_ = 0;
+    mutable std::size_t relation_revision_ = 0;
     mutable std::map<Edge, std::unordered_map<std::size_t, int>> decoder_values_;
+    // Adjacent gates repeatedly ask about the same two subgraphs. Cache
+    // completed proofs across queries, with fixed space and exact edge keys.
+    // Collisions only evict entries. The per-query memo still handles them.
+    struct Proof { Edge a = 0, b = 0; bool result = false; };
+    mutable std::vector<Proof> proofs_;
+    struct EdgePairHash {
+        std::size_t operator()(const std::pair<Edge, Edge>& edges) const {
+            std::uint64_t seed = edges.first;
+            hashCombine(seed, edges.second);
+            return seed;
+        }
+    };
+    using QueryMemo = std::pmr::unordered_map<std::pair<Edge, Edge>, bool, EdgePairHash>;
+
+    void refreshRelations() const {
+        if (relation_revision_ == relations_->relationRevision()) return;
+        decoder_values_.clear();
+        proofs_.clear();
+        relation_revision_ = relations_->relationRevision();
+    }
 public:
     std::size_t depth(Edge root) const {
         // Nodes are immutable and topologically appended. Cache their actual
@@ -301,9 +322,7 @@ public:
         if (!relations_->equalityDecoder(fact)) return {};
         // Three-valued cofactor of a shared decoder DAG, on an explicit stack.
         // Its linear work is separate from the generic recursive proof budget.
-        if (decoder_revision_ != relations_->decoderRevision()) {
-            decoder_values_.clear(); decoder_revision_ = relations_->decoderRevision();
-        }
+        refreshRelations();
         auto& known = decoder_values_[fact];
         known.emplace(0, 0);
         std::vector<std::pair<std::size_t, bool>> pending{{b / 2, false}};
@@ -350,19 +369,32 @@ public:
         return result;
     }
     bool implies(Edge a, Edge b) const {
+        refreshRelations();
         if (auto decoded = decoderImplies(a, b)) return *decoded;
+        // Grow only between queries, so recursion never invalidates slots.
+        if (proofs_.size() < nodes.size() && proofs_.size() < (1u << 16))
+            proofs_.resize(nodes.size() < 256 ? 256 : (1u << 16));
         const std::size_t max_depth = depth(a) + depth(b) + 1;
         // A DAG-aware allowance grows quadratically with actual depth, rather than
         // rejecting the ninth level of an otherwise inexpensive proof.
         std::size_t budget = 4 * (max_depth + 1) * (depth(a) + depth(b) + 2);
-        std::map<std::pair<Edge, Edge>, bool> memo;
+        // Only equality lookups matter. Release temporary entries in bulk
+        // after each query instead of allocating a tree node per edge pair.
+        std::pmr::monotonic_buffer_resource arena;
+        QueryMemo memo(&arena);
         return impliesWithin(a, b, max_depth, budget, memo);
     }
+private:
     bool impliesWithin(Edge a, Edge b, std::size_t remaining_depth, std::size_t& budget,
-                       std::map<std::pair<Edge, Edge>, bool>& memo) const {
+                       QueryMemo& memo) const {
         if (!a || b == 1 || a == b) return true;
         if (a <= 1 || b <= 1) return false;
-        const Node x = nodes[a / 2], y = nodes[b / 2];
+        const auto& x = nodes[a / 2];
+        const auto& y = nodes[b / 2];
+        std::uint64_t hash = a;
+        hashCombine(hash, b);
+        auto& proof = proofs_[hash % proofs_.size()];
+        if (proof.a == a && proof.b == b) return proof.result;
         if (x.input && y.input) {
             if (auto decoded = relations_->decoderValue(x.fact ^ (a & 1), y.fact ^ (b & 1)))
                 return *decoded;
@@ -383,9 +415,13 @@ public:
             if (!x.input && !(a & 1)) result = prove(x.a, b) || prove(x.b, b);
             if (!result && !y.input && (b & 1)) result = prove(a, y.a ^ 1) || prove(a, y.b ^ 1);
         }
+        // A failed search at its budget is inconclusive. A later query
+        // with a larger allowance must still be able to prove this pair.
+        if (budget) proof = {a, b, result};
         memo.emplace(key, result);
         return result;
     }
+public:
     Edge land(Edge a, Edge b, unsigned depth = 0) {
         if (a > b) std::swap(a, b);
         if (!a || a == (b ^ 1)) return 0;
@@ -729,8 +765,8 @@ inline Operand constant(bool value) {
 
 inline bool normalizeBooleanControl(MutableProgram& graph) {
     using namespace boolean_detail;
-    Program& program = graph.program();
-    const auto order = width_detail::topologicalOrder(program);
+    const auto& program = graph.program();
+    const auto& order = graph.topologicalOrder();
     const std::size_t count = program.signals.size();
     std::vector<bool> internal(count), output(count);
     for (const auto& signal : program.signals) {
@@ -863,16 +899,15 @@ inline bool normalizeBooleanControl(MutableProgram& graph) {
         Operand operand;
         auto found = representatives.find(value);
         if (found == representatives.end()) {
-            operand = width_detail::appendTemp(program, {1, {}}, std::move(op), "normalized shared Boolean DAG");
+            operand = graph.appendTemp({1, {}}, std::move(op), "normalized shared Boolean DAG");
             changed = true;
         } else {
             auto& signal = program.signal(found->second);
-            op.debug = signal.driver->debug; op.source_locs = signal.driver->source_locs;
             if (!(graph.operationSignature(*signal.driver) == graph.operationSignature(op))) {
-                signal.driver = std::move(op); changed = true;
+                graph.replaceDriver(signal.id, std::move(op), "normalized shared Boolean DAG");
+                changed = true;
             }
-            operand.kind = OperandKind::Symbol; operand.node = signal.id;
-            operand.text = signal.name; operand.type = signal.type;
+            operand = graph.symbolOperand(signal);
         }
         emitted.emplace(value, operand);
     };
@@ -904,13 +939,12 @@ inline bool normalizeBooleanControl(MutableProgram& graph) {
         if (operand.kind == OperandKind::Symbol && operand.node == id) continue;
         auto& signal = program.signal(static_cast<NodeId>(id));
         Operation op; op.kind = OperationKind::Assign; op.type = signal.type;
-        op.operands = {operand}; op.debug = signal.driver->debug;
-        op.source_locs = signal.driver->source_locs;
+        op.operands = {operand};
         if (!(graph.operationSignature(*signal.driver) == graph.operationSignature(op))) {
-            signal.driver = std::move(op); changed = true;
+            graph.replaceDriver(signal.id, std::move(op), "normalized shared Boolean DAG");
+            changed = true;
         }
     }
-    if (changed) graph.markValueFactsDirty();
     // Remove superseded Boolean nodes and their now-unused cones from BEIR.
     return eliminateDeadNodes(graph) || changed;
 }

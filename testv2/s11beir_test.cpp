@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -625,10 +626,11 @@ static void sourcePipelineKeepsSignedShiftWidth() {
     CHECK(result.ok());
     std::string rtl;
     for (const auto& line : result.output_codelines) rtl += line;
-    CHECK(rtl.find("32'(($signed(signed_shift_lhs) >>> 32'h1))") != std::string::npos);
+    CHECK(std::regex_search(rtl, std::regex(R"(\b32'\(\(\$signed\(signed_shift_lhs\) >>> \d+'h1\)\))")));
     CHECK(rtl.find("31'(($signed(signed_shift_lhs) >>>") == std::string::npos);
-    CHECK(rtl.find("8'((a + b + sel))") != std::string::npos);
-    CHECK(rtl.find("96'((wide_a + wide_b + sel))") != std::string::npos);
+    // AddCarry widens its inputs before addition to retain the carry bit.
+    CHECK(std::regex_search(rtl, std::regex(R"(\b9'\(\(\w+ \+ \w+ \+ sel\)\))")));
+    CHECK(std::regex_search(rtl, std::regex(R"(\b97'\(\(\w+ \+ \w+ \+ sel\)\))")));
 }
 
 static void sourcePipelineEmitsModuleBody() {

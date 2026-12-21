@@ -296,6 +296,42 @@ static void helperReturnAndMutableRefInline() {
     CHECK(hasAssignToRoot(s6.program->top, "t"));
 }
 
+static void chainedCallsKeepUniqueNamesAndEdges() {
+    auto top = baseTop();
+    top.params.push_back(valueParam("a", int8()));
+    top.params.push_back(outputParam("out", int8()));
+    // Deliberately occupy both the preferred parameter name and suffix 0.
+    top.body.push_back(decl("__s6_next_0_x_", int8(), make_literal("1", int8())));
+    top.body.push_back(decl("__s6_next_0_x_0", int8(), make_literal("2", int8())));
+    auto next = std::make_shared<FunctionAST>();
+    next->name = "next";
+    next->return_type = int8();
+    next->params.push_back(valueParam("x", int8()));
+    next->body.push_back(ret(make_var("x", int8())));
+    top.helpers.push_back(next);
+    for (int i = 0; i < 32; ++i) {
+        auto arg = make_var(i ? "out" : "a", int8());
+        top.body.push_back(assign(make_var("out", int8()), call("next", {arg}, int8())));
+    }
+    auto s6 = runS6(top);
+    const auto& fn = s6.program->top;
+    expectNoCalls(fn);
+    CHECK(s6.summaries.size() == 32);
+    std::unordered_set<std::string> names;
+    for (const auto& symbol : fn.symbols) CHECK(names.insert(symbol.name).second);
+    CHECK(names.count("__s6_next_0_x_1"));
+    for (const auto& block : fn.blocks) {
+        if (block->id != fn.exit) CHECK(!block->successors.empty());
+        for (const auto& edge : block->successors) {
+            CHECK(edge.from == block->id);
+            bool found = false;
+            for (const auto& pred : fn.blocks.at(edge.to)->predecessors)
+                if (pred.from == edge.from && pred.to == edge.to) found = true;
+            CHECK(found);
+        }
+    }
+}
+
 static void valueParamWriteDoesNotAliasCallerActual() {
     auto top = baseTop();
     top.params.push_back(valueParam("a", int8()));
@@ -579,6 +615,7 @@ static void sourceLoopCallsInlineAfterUnroll() {
 
 int main() {
     helperReturnAndMutableRefInline();
+    chainedCallsKeepUniqueNamesAndEdges();
     valueParamWriteDoesNotAliasCallerActual();
     constRefParamAliasesCallerLValue();
     constRefRValueStillGetsStorage();

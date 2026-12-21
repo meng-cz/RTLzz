@@ -161,43 +161,6 @@ inline Operand allOnesOperand(const ValueType& type) {
     return constantOperand(std::move(limbs), type);
 }
 
-inline void setAssign(Operation& op,
-                      Operand operand,
-                      const ValueType& type,
-                      const std::string& reason,
-                      const Program& program) {
-    std::vector<DebugLoc> source_locs = op.source_locs;
-    source_locs.insert(source_locs.end(), op.debug.source_locs.begin(), op.debug.source_locs.end());
-    DebugInfo previous_debug = op.debug;
-    op.kind = OperationKind::Assign;
-    op.op = OpCode::None;
-    op.operands.clear();
-    op.signed_truncation = false;
-    op.operands.push_back(std::move(operand));
-    op.type = type;
-    op.to_width = 0;
-    op.hi = -1;
-    op.lo = -1;
-    op.bit = -1;
-    op.times = 0;
-    op.debug.origin = DebugOrigin::Generated;
-    addDebugInfoLocs(op.debug, previous_debug);
-    addDebugLocs(op.debug, source_locs);
-    addDebugMessage(op.debug, reason);
-    op.debug.reason = reason;
-    op.debug.derived_nodes.clear();
-    op.debug.derived_names.clear();
-    for (const auto& operand_ref : op.operands) {
-        if (operand_ref.kind == OperandKind::Symbol && operand_ref.node != kInvalidNodeId) {
-            op.debug.derived_nodes.push_back(operand_ref.node);
-        } else if (!operand_ref.text.empty()) {
-            op.debug.derived_names.push_back(operand_ref.text);
-        }
-    }
-    addOperandDebugLocs(op.debug, program, op.operands);
-    op.source_locs = op.debug.source_locs;
-}
-
 inline bool rewriteBinary(Operation& op, const Program& program) {
     if (op.kind != OperationKind::Binary || op.operands.size() != 2) return false;
 
@@ -211,152 +174,152 @@ inline bool rewriteBinary(Operation& op, const Program& program) {
     switch (op.op) {
     case OpCode::Add:
         if (isZero(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed addition by zero", program);
+            setAssign(op, std::move(lhs), type, "removed addition by zero");
             return true;
         }
         if (isZero(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed addition of zero", program);
+            setAssign(op, std::move(rhs), type, "removed addition of zero");
             return true;
         }
         return false;
     case OpCode::Sub:
         if (isZero(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed subtraction by zero", program);
+            setAssign(op, std::move(lhs), type, "removed subtraction by zero");
             return true;
         }
         return false;
     case OpCode::Mul:
         if (isZero(lhs, program) || isZero(rhs, program)) {
-            setAssign(op, zeroOperand(type), type, "folded multiplication by zero", program);
+            setAssign(op, zeroOperand(type), type, "folded multiplication by zero");
             return true;
         }
         if (isOne(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed multiplication by one", program);
+            setAssign(op, std::move(lhs), type, "removed multiplication by one");
             return true;
         }
         if (isOne(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed multiplication of one", program);
+            setAssign(op, std::move(rhs), type, "removed multiplication of one");
             return true;
         }
         return false;
     case OpCode::BitAnd:
         if (bitAndLeavesLeftUnchanged(lhs_facts, rhs_facts, width)) {
-            setAssign(op, std::move(lhs), type, "removed redundant bitwise and by value facts", program);
+            setAssign(op, std::move(lhs), type, "removed redundant bitwise and by value facts");
             return true;
         }
         if (bitAndLeavesLeftUnchanged(rhs_facts, lhs_facts, width)) {
-            setAssign(op, std::move(rhs), type, "removed redundant bitwise and by value facts", program);
+            setAssign(op, std::move(rhs), type, "removed redundant bitwise and by value facts");
             return true;
         }
         if (allBitsSatisfy(width, [&](int bit) {
                 return knownZeroBit(lhs_facts, bit) || knownZeroBit(rhs_facts, bit);
             })) {
-            setAssign(op, zeroOperand(type), type, "folded bitwise and to zero by value facts", program);
+            setAssign(op, zeroOperand(type), type, "folded bitwise and to zero by value facts");
             return true;
         }
         if (isZero(lhs, program) || isZero(rhs, program)) {
-            setAssign(op, zeroOperand(type), type, "folded bitwise and with zero", program);
+            setAssign(op, zeroOperand(type), type, "folded bitwise and with zero");
             return true;
         }
         if (isAllOnes(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed bitwise and with all ones", program);
+            setAssign(op, std::move(lhs), type, "removed bitwise and with all ones");
             return true;
         }
         if (isAllOnes(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed bitwise and of all ones", program);
+            setAssign(op, std::move(rhs), type, "removed bitwise and of all ones");
             return true;
         }
         return false;
     case OpCode::BitOr:
         if (bitOrLeavesLeftUnchanged(lhs_facts, rhs_facts, width)) {
-            setAssign(op, std::move(lhs), type, "removed redundant bitwise or by value facts", program);
+            setAssign(op, std::move(lhs), type, "removed redundant bitwise or by value facts");
             return true;
         }
         if (bitOrLeavesLeftUnchanged(rhs_facts, lhs_facts, width)) {
-            setAssign(op, std::move(rhs), type, "removed redundant bitwise or by value facts", program);
+            setAssign(op, std::move(rhs), type, "removed redundant bitwise or by value facts");
             return true;
         }
         if (allBitsSatisfy(width, [&](int bit) {
                 return knownOneBit(lhs_facts, bit) || knownOneBit(rhs_facts, bit);
             })) {
-            setAssign(op, allOnesOperand(type), type, "folded bitwise or to all ones by value facts", program);
+            setAssign(op, allOnesOperand(type), type, "folded bitwise or to all ones by value facts");
             return true;
         }
         if (isZero(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed bitwise or with zero", program);
+            setAssign(op, std::move(lhs), type, "removed bitwise or with zero");
             return true;
         }
         if (isZero(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed bitwise or of zero", program);
+            setAssign(op, std::move(rhs), type, "removed bitwise or of zero");
             return true;
         }
         if (isAllOnes(lhs, program) || isAllOnes(rhs, program)) {
-            setAssign(op, allOnesOperand(type), type, "folded bitwise or with all ones", program);
+            setAssign(op, allOnesOperand(type), type, "folded bitwise or with all ones");
             return true;
         }
         return false;
     case OpCode::BitXor:
         if (sameOperand(lhs, rhs)) {
-            setAssign(op, zeroOperand(type), type, "folded bitwise xor of identical operands", program);
+            setAssign(op, zeroOperand(type), type, "folded bitwise xor of identical operands");
             return true;
         }
         if (allKnownZero(rhs_facts, width)) {
-            setAssign(op, std::move(lhs), type, "removed redundant bitwise xor by value facts", program);
+            setAssign(op, std::move(lhs), type, "removed redundant bitwise xor by value facts");
             return true;
         }
         if (allKnownZero(lhs_facts, width)) {
-            setAssign(op, std::move(rhs), type, "removed redundant bitwise xor by value facts", program);
+            setAssign(op, std::move(rhs), type, "removed redundant bitwise xor by value facts");
             return true;
         }
         if (allBitsSatisfy(width, [&](int bit) {
                 return (knownZeroBit(lhs_facts, bit) && knownZeroBit(rhs_facts, bit)) ||
                        (knownOneBit(lhs_facts, bit) && knownOneBit(rhs_facts, bit));
             })) {
-            setAssign(op, zeroOperand(type), type, "folded bitwise xor to zero by value facts", program);
+            setAssign(op, zeroOperand(type), type, "folded bitwise xor to zero by value facts");
             return true;
         }
         if (allBitsSatisfy(width, [&](int bit) {
                 return (knownZeroBit(lhs_facts, bit) && knownOneBit(rhs_facts, bit)) ||
                        (knownOneBit(lhs_facts, bit) && knownZeroBit(rhs_facts, bit));
             })) {
-            setAssign(op, allOnesOperand(type), type, "folded bitwise xor to all ones by value facts", program);
+            setAssign(op, allOnesOperand(type), type, "folded bitwise xor to all ones by value facts");
             return true;
         }
         if (isZero(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed bitwise xor with zero", program);
+            setAssign(op, std::move(lhs), type, "removed bitwise xor with zero");
             return true;
         }
         if (isZero(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed bitwise xor of zero", program);
+            setAssign(op, std::move(rhs), type, "removed bitwise xor of zero");
             return true;
         }
         return false;
     case OpCode::LogicAnd:
         if (isZero(lhs, program) || isZero(rhs, program)) {
-            setAssign(op, zeroOperand(type), type, "folded logical and with false", program);
+            setAssign(op, zeroOperand(type), type, "folded logical and with false");
             return true;
         }
         if (isOne(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed logical and with true", program);
+            setAssign(op, std::move(lhs), type, "removed logical and with true");
             return true;
         }
         if (isOne(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed logical and of true", program);
+            setAssign(op, std::move(rhs), type, "removed logical and of true");
             return true;
         }
         return false;
     case OpCode::LogicOr:
         if (isOne(lhs, program) || isOne(rhs, program)) {
             Operand one = constantOperand({1}, type);
-            setAssign(op, std::move(one), type, "folded logical or with true", program);
+            setAssign(op, std::move(one), type, "folded logical or with true");
             return true;
         }
         if (isZero(rhs, program)) {
-            setAssign(op, std::move(lhs), type, "removed logical or with false", program);
+            setAssign(op, std::move(lhs), type, "removed logical or with false");
             return true;
         }
         if (isZero(lhs, program)) {
-            setAssign(op, std::move(rhs), type, "removed logical or of false", program);
+            setAssign(op, std::move(rhs), type, "removed logical or of false");
             return true;
         }
         return false;
@@ -372,11 +335,11 @@ inline bool rewriteUnary(Operation& op, const Program& program) {
     Operand operand = op.operands[0];
     const ValueType type = op.type;
     if (isZero(operand, program)) {
-        setAssign(op, allOnesOperand(type), type, "folded bitwise not of zero", program);
+        setAssign(op, allOnesOperand(type), type, "folded bitwise not of zero");
         return true;
     }
     if (isAllOnes(operand, program)) {
-        setAssign(op, zeroOperand(type), type, "folded bitwise not of all ones", program);
+        setAssign(op, zeroOperand(type), type, "folded bitwise not of all ones");
         return true;
     }
     if (operand.kind == OperandKind::Symbol) {
@@ -386,7 +349,7 @@ inline bool rewriteUnary(Operation& op, const Program& program) {
             signal->driver->op == OpCode::BitNot &&
             signal->driver->operands.size() == 1) {
             setAssign(op, signal->driver->operands[0], type,
-                      "removed double bitwise not", program);
+                      "removed double bitwise not");
             return true;
         }
     }
@@ -398,12 +361,12 @@ inline bool rewriteIte(Operation& op, const Program& program) {
     const auto& a = op.operands[1];
     const auto& b = op.operands[2];
     if (a.type.width == b.type.width && a.type.array_dims == b.type.array_dims && sameOperand(a, b)) {
-        setAssign(op, a, op.type, "removed mux with identical branches", program);
+        setAssign(op, a, op.type, "removed mux with identical branches");
         return true;
     }
     if (const auto* condition = constantOf(op.operands[0], program)) {
         Operand selected = op.operands[condition->isZero() ? 2 : 1];
-        setAssign(op, std::move(selected), op.type, "selected constant mux branch", program);
+        setAssign(op, std::move(selected), op.type, "selected constant mux branch");
         return true;
     }
     return false;
@@ -433,7 +396,7 @@ inline bool rewriteCase(Operation& op, const Program& program) {
 
     if (operands.size() == 1) {
         setAssign(op, std::move(operands.front()), type,
-                  "selected statically reachable case branch", program);
+                  "selected statically reachable case branch");
         return true;
     }
 
@@ -446,15 +409,12 @@ inline bool rewriteCase(Operation& op, const Program& program) {
         }
     }
     if (identical && sameOperand(first_value, operands.back())) {
-        setAssign(op, first_value, type, "removed case with identical results", program);
+        setAssign(op, first_value, type, "removed case with identical results");
         return true;
     }
     if (!changed) return false;
     op.operands = std::move(operands);
-    addDebugMessage(op.debug, "removed unreachable constant case branches");
     op.debug.reason = "removed unreachable constant case branches";
-    addOperandDebugLocs(op.debug, program, op.operands);
-    op.source_locs = op.debug.source_locs;
     return true;
 }
 
@@ -463,17 +423,14 @@ inline bool rewriteCase(Operation& op, const Program& program) {
 inline bool simplifyAlgebraicIdentities(MutableProgram& graph) {
     graph.ensureValueFacts();
     bool changed = false;
-    for (auto& signal : graph.program().signals) {
-        if (!signal.driver) continue;
-        bool signal_changed =
-            algebraic_detail::rewriteCase(*signal.driver, graph.program()) ||
-            algebraic_detail::rewriteIte(*signal.driver, graph.program()) ||
-            algebraic_detail::rewriteBinary(*signal.driver, graph.program()) ||
-            algebraic_detail::rewriteUnary(*signal.driver, graph.program());
-        if (signal_changed) signal.debug = signal.driver->debug;
-        changed = signal_changed || changed;
+    for (const auto& signal : graph.program().signals) {
+        changed |= graph.editDriver(signal.id, [&](Operation& op) {
+            return algebraic_detail::rewriteCase(op, graph.program()) ||
+                   algebraic_detail::rewriteIte(op, graph.program()) ||
+                   algebraic_detail::rewriteBinary(op, graph.program()) ||
+                   algebraic_detail::rewriteUnary(op, graph.program());
+        });
     }
-    if (changed) graph.markValueFactsDirty();
     return changed;
 }
 

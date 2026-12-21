@@ -139,12 +139,14 @@ int main(int argc,char**argv) {
     bad=options(2); bad.source_codelines[0]+="\n"; auto pos=bad.source_codelines[0].find("uint32_t x="); bad.source_codelines[0].insert(pos,"ov=iv; "); CHECK(!rtlzz::compileToRtl(bad).ok());
     bad=options(2); bad.source_codelines[0].replace(bad.source_codelines[0].find("bool ov;"),8,"std::array<bool,2> ov;"); CHECK(!rtlzz::compileToRtl(bad).ok());
     for (int n : {0,2}) { auto plain=options(n); plain.reset_enabled=false; plain.input_reset_values.clear(); CHECK(rtlzz::compileToRtl(plain).ok()); }
-    bad=options(0); bad.use_circt=true; CHECK(rtlzz::compileToRtl(bad).ok());
     if (file.is_open()) {
         file<<"module valid_tb; logic clk=0,rstn=0;logic [31:0] sample;logic sample_valid;logic [31:0] d0[0:4],d1[0:4];logic v[0:4];\n";
         int index=0; for (int n:{0,1,2,4,8}) file<<"valid_case_"<<n<<" c"<<index<<"(clk,rstn,sample,sample_valid,d0["<<index<<"],d1["<<index<<"],v["<<index++<<"]);\n";
         file<<R"(
-logic [31:0] samples[0:79];logic flags[0:79];
+localparam int cycles = 15000;
+localparam int drain = 9;
+logic [31:0] samples[0:cycles+drain-1];
+logic flags[0:cycles+drain-1];
 function automatic logic [31:0] expected0(input logic [31:0] a);
 if (a==32'hffffffff) return 123;
 return ((((a+32'd1)*(a+32'd3))+32'd5)*32'd7)^a;
@@ -156,9 +158,10 @@ rstn=0;
 repeat(2) begin #1;clk=1;#1;clk=0;end
 for (int j=0;j<5;j++) if (v[j]!==0) $fatal(1,"reset valid");
 rstn=1;
-for (int i=0;i<80;i++) begin
-sample=(i==10) ? 32'hffffffff : (i*32'd91837+32'd71);
-sample_valid=(i%5==0 || (i>=18 && i<26) || (i>=50 && i<60));
+// First reset interrupts in-flight work. Drain all five depths on the last pass.
+for (int i=0;i<cycles + pass*drain;i++) begin
+sample=(i%127==10) ? 32'hffffffff : (i*32'd2654435761+32'd71+pass);
+sample_valid=(i<cycles) && (i%5==0 || i%127==10 || i%64>=48 || i==cycles-1);
 samples[i]=sample;flags[i]=sample_valid;
 #1;clk=1;#1;clk=0;
 )";

@@ -364,10 +364,14 @@ static void postSinkingCleanup() {
     auto a = node(p,"a",1), b = node(p,"b",1);
     auto both = binary(p,OpCode::LogicAnd,a,b,1);
     auto inner = mux(p,both,literal(9),literal(10));
-    auto root = mux(p,a,mux(p,b,inner,literal(9)),literal(9)); output(p,root);
+    // A matching immediate guard allows a complete proof. With two nested
+    // guards only the nearest one participates, so also check that truth table.
+    auto root = mux(p,both,inner,literal(9)); output(p,root);
+    auto nested = mux(p,both,literal(9),literal(10));
+    output(p,mux(p,a,mux(p,b,nested,literal(9)),literal(9)));
     // Test cleanup after explicitly invoking sinking; the pipeline may disable it.
     MutableProgram sunk(p);
-    sinkPredicates(sunk);
+    CHECK(sinkPredicates(sunk));
     auto result = optimizeProgram(sunk.finish());
     for (const auto& signal : result.signals) if (signal.name == p.outputs[0]) {
         CHECK(signal.driver->kind == OperationKind::Assign);
@@ -376,7 +380,8 @@ static void postSinkingCleanup() {
     }
     for (unsigned a_value=0;a_value<2;++a_value) for(unsigned b_value=0;b_value<2;++b_value) {
         std::map<std::string,uint64_t> in{{"a",a_value},{"b",b_value}};
-        CHECK(eval(p,p.outputs[0],in)==eval(result,p.outputs[0],in));
+        for (const auto& name : p.outputs)
+            CHECK(eval(p,name,in)==eval(result,name,in));
     }
     auto none = parseOptions({"none"});
     CHECK(!none.exclusive_muxes && !none.balance_trees && !none.predicate_sinking &&
