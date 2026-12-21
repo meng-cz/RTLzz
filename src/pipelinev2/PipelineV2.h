@@ -3,6 +3,8 @@
 #include "backend/beir.hpp"
 #include "backend/pipeline.hpp"
 #include "backend/rtlgen.hpp"
+#include "s9ssa/S9SSA.h"
+#include "s10predicate/S10Predicate.h"
 
 #include <cstddef>
 #include <functional>
@@ -45,6 +47,10 @@ struct PipelineConfig {
     bool use_circt = false;
     bool rtl_module_body = false;
     std::vector<std::pair<std::string, std::string>> rtl_port_bindings;
+    // Allow each compilation to choose its own value limits. Default
+    // construction retains the same limits as the standalone stages.
+    s9ssa::SSAOptions ssa_options;
+    s10predicate::PredicateOptions predicate_options;
 };
 
 struct PipelineResult {
