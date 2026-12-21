@@ -1,10 +1,13 @@
-"""Regression tests for observable write-data pairing in the RTL differential harness."""
+"""Unit tests for the RTL differential harness."""
 import copy
 import unittest
 import tempfile
 from pathlib import Path
 
-from differential_rtl import cpp_value_expr, write_data_guards, generate_verilator_harness, parse_stream_results, rtl_port_names
+from differential_rtl import (
+    check_pipeline_metadata, cpp_value_expr, edge_inputs, exhaustive_inputs, generate_verilator_harness,
+    parse_stream_results, rtl_port_names, write_data_guards,
+)
 
 
 def port(name, width, dims=(), symbols=None, direction='Output'):
@@ -18,6 +21,12 @@ class WriteDataGuardsTest(unittest.TestCase):
         normalized = {'name': 'Int<32>', 'width': 32, 'hw_kind': 'Int'}
         self.assertNotIn('.template to', cpp_value_expr('result', normalized, 'uint32_t'))
         self.assertIn('.template to', cpp_value_expr('result', normalized, 'Int<32>'))
+
+    def test_builtin_array_retains_element_type(self):
+        normalized = {"name": "Int<32>", "width": 32}
+        source_type = "std::array<std::array<uint32_t, 3>, 2>"
+        self.assertNotIn(".template to", cpp_value_expr("a[0][1]", normalized, source_type))
+        self.assertIn(".template to", cpp_value_expr("a[0]", normalized, "std::array<Int<32>, 2>"))
 
     def test_scalar_and_array_pairs(self):
         program = {'ports': [port('wdata_r', 32), port('wen_r', 1),
@@ -45,6 +54,38 @@ class WriteDataGuardsTest(unittest.TestCase):
 
 
 class PipelineHarnessTest(unittest.TestCase):
+    def test_boundaries_respect_widths_and_input_ranges(self):
+        program = {"ports": [port("a", 96, direction="Input"),
+                             port("b", 8, direction="Input"), port("result", 1)]}
+        rows = edge_inputs(program, {"b": (3, 140)})
+        high = (1 << 96) - 1
+        self.assertEqual([row["a"] for row in rows], [0, high, high >> 1, 1 << 95, 0, high])
+        self.assertEqual([row["b"] for row in rows], [3, 140, 127, 128, 140, 3])
+        self.assertTrue(all("result" not in row for row in rows))
+
+    def test_exhaustive_cartesian_product(self):
+        program = {"ports": [port("data", 2, (2,), ["x", "y"], direction="Input"),
+                             port("enable", 1, direction="Input"), port("result", 8)]}
+        rows = exhaustive_inputs(program, {"x": (1, 2)}, 16)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual({(row["x"], row["y"], row["enable"]) for row in rows},
+                         {(x, y, en) for x in (1, 2) for y in range(4) for en in (0, 1)})
+        with self.assertRaisesRegex(ValueError, "--cases 32"):
+            exhaustive_inputs(program, {}, 16)
+        with self.assertRaises(ValueError):
+            exhaustive_inputs({"ports": [port("wide", 129, direction="Input")]}, {}, 512)
+
+    def test_timing_checked_against_request(self):
+        check_pipeline_metadata({}, 0, "clk")
+        with self.assertRaises(RuntimeError):
+            check_pipeline_metadata({}, 2, "clk")
+        meta = {"register_stages": 2, "external_capture_cycles": 3, "clock_name": "clk"}
+        check_pipeline_metadata({"pipeline": meta}, 2, "clk")
+        for key, wrong in (("register_stages", 1), ("external_capture_cycles", 2),
+                           ("clock_name", "other")):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                check_pipeline_metadata({"pipeline": {**meta, key: wrong}}, 2, "clk")
+
     def test_backend_port_renaming_keeps_oracle_labels(self):
         program = {"ports": [port("input", 32, direction="Input"),
                              port("bias", 32, direction="Input"), port("result", 32)]}
@@ -68,6 +109,17 @@ class PipelineHarnessTest(unittest.TestCase):
                          {"values": "values", "result": "result", "clk": "clk"})
         with self.assertRaises(RuntimeError):
             rtl_port_names("top", program, "module top(input only_one); endmodule")
+
+    def test_port_shape_drift_is_rejected_before_simulation(self):
+        program = {"ports": [port("a", 8, direction="Input"),
+                             port("b", 8, direction="Input"), port("out", 8, (2, 3))]}
+        rtl = "module top(input [7:0] a, b, output logic [7:0] out [0:1][0:2]); endmodule"
+        rtl_port_names("top", program, rtl)
+        for broken in (rtl.replace("[7:0]", "[6:0]", 1),
+                       rtl.replace("[0:1][0:2]", "[0:2][0:1]"),
+                       rtl.replace("[0:1][0:2]", "[0:5]")):
+            with self.subTest(rtl=broken), self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+                rtl_port_names("top", program, broken)
 
     def test_stream_markers_do_not_split_output_names(self):
         self.assertEqual(parse_stream_results("case=0\nshowcase=7\ncase=1\nshowcase=11\n", 2),

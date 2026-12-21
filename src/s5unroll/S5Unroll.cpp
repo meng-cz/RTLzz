@@ -88,7 +88,7 @@ std::optional<std::int64_t> parseLiteral(const std::string& text) {
     if (text == "false") return 0;
     try {
         std::size_t pos = 0;
-        auto value = std::stoll(text, &pos, 0);
+        auto value = static_cast<std::int64_t>(std::stoull(text, &pos, 0));
         if (pos == text.size()) return value;
     } catch (...) {
     }
@@ -154,8 +154,8 @@ std::optional<std::uint64_t> applyBinary(BinaryOp op,
     case BinaryOp::BitAnd: out = lhs & rhs; break;
     case BinaryOp::BitOr: out = lhs | rhs; break;
     case BinaryOp::BitXor: out = lhs ^ rhs; break;
-    case BinaryOp::Shl: out = lhs << rhs; break;
-    case BinaryOp::Shr: out = lhs >> rhs; break;
+    case BinaryOp::Shl: out = rhs >= 64 ? 0 : lhs << rhs; break;
+    case BinaryOp::Shr: out = rhs >= 64 ? 0 : lhs >> rhs; break;
     default:
         return std::nullopt;
     }
@@ -163,11 +163,24 @@ std::optional<std::uint64_t> applyBinary(BinaryOp op,
 }
 
 std::optional<ConstValue> evalOp(const OpExpr& op, const ConstEnv& env) {
+    if (op.kind == OpExpr::Kind::Unary && op.operands.size() == 1) {
+        auto value = constantOf(op.operands[0], env);
+        if (!value) return std::nullopt;
+        auto bits = value->value;
+        switch (op.unary_op) {
+        case UnaryOp::Plus: break;
+        case UnaryOp::Negate: bits = 0 - bits; break;
+        case UnaryOp::BitNot: bits = ~bits; break;
+        case UnaryOp::LogicalNot: bits = !bits; break;
+        }
+        return ConstValue{bits & maskForWidth(typeWidth(op.type)), op.type};
+    }
     if (op.kind == OpExpr::Kind::Cast && op.operands.size() == 1) {
         auto value = constantOf(op.operands[0], env);
         if (!value) return std::nullopt;
-        return ConstValue{wrapValue(static_cast<std::int64_t>(value->value),
-                                    op.cast_type),
+        auto source_type = value->type;
+        source_type.is_signed |= op.operands[0].signed_view;
+        return ConstValue{wrapValue(signedValue(value->value, source_type), op.cast_type),
                           op.cast_type};
     }
     if (op.kind != OpExpr::Kind::Binary || op.operands.size() != 2) {
@@ -713,8 +726,12 @@ bool evalLoopCondition(BinaryOp compare,
                        std::uint64_t value,
                        std::uint64_t bound,
                        const TypeInfo& type) {
-    std::int64_t a = signedValue(value, type);
-    std::int64_t b = signedValue(bound, type);
+    // Flipping the sign bit maps two's-complement ordering onto unsigned
+    // ordering without narrowing 64-bit unsigned bounds to int64_t.
+    const int width = typeWidth(type);
+    const auto bias = type.is_signed ? std::uint64_t{1} << (width - 1) : 0;
+    const auto a = (value & maskForWidth(width)) ^ bias;
+    const auto b = (bound & maskForWidth(width)) ^ bias;
     switch (compare) {
     case BinaryOp::Lt: return a < b;
     case BinaryOp::Le: return a <= b;
@@ -729,7 +746,7 @@ bool evalLoopCondition(BinaryOp compare,
 std::uint64_t advanceInduction(std::uint64_t value,
                                std::int64_t delta,
                                const TypeInfo& type) {
-    return wrapValue(signedValue(value, type) + delta, type);
+    return (value + static_cast<std::uint64_t>(delta)) & maskForWidth(typeWidth(type));
 }
 
 std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
@@ -760,7 +777,19 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
         : region.condition_prelude;
     for (const auto& pred : externalPredecessors(fn, region, init_target)) {
         ConstEnv env;
-        updateConstEnv(*fn.blocks[static_cast<std::size_t>(pred.from)], env);
+        // A preceding zero-trip loop can leave an empty exit block between
+        // the initializer and this loop. Follow only unambiguous control flow.
+        std::vector<BlockId> chain;
+        std::set<BlockId> seen;
+        for (auto id = pred.from; seen.insert(id).second;) {
+            const auto& block = *fn.blocks[id];
+            if (block.loop_stack != fn.blocks[pred.from]->loop_stack) break;
+            chain.push_back(id);
+            if (block.predecessors.size() != 1) break;
+            id = block.predecessors.front().from;
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            updateConstEnv(*fn.blocks[*it], env);
         for (const auto& [symbol, value] : env.values) header_env.values[symbol] = value;
     }
     updateConstEnv(prelude, header_env);
@@ -783,13 +812,36 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
         fail("Cannot statically analyze loop: condition op is not a comparison");
     }
 
-    s3statementize::SymbolId lhs_var = operandSymbol(cond_op->operands[0]);
-    s3statementize::SymbolId rhs_var = operandSymbol(cond_op->operands[1]);
+    // Clang promotes narrow counters to int before testing them. Track
+    // updates on the storage symbol and compare in the promoted domain.
+    auto counter = [&](const Operand& operand) -> const Operand& {
+        for (const auto& stmt : prelude.stmts) {
+            if (assignedRoot(stmt) != operandSymbol(operand) ||
+                stmt.stmt->kind != S3StmtKind::Op) continue;
+            const auto& op = stmt.stmt->op;
+            if (op.kind == OpExpr::Kind::Cast && op.operands.size() == 1 &&
+                typeWidth(op.operands[0].type) <= typeWidth(operand.type))
+                return op.operands[0];
+        }
+        return operand;
+    };
+    auto lhs_var = operandSymbol(counter(cond_op->operands[0]));
+    auto rhs_var = operandSymbol(counter(cond_op->operands[1]));
     s3statementize::SymbolId var = -1;
     std::string var_name;
     ConstValue bound;
     bool var_on_lhs = false;
-    if (lhs_var >= 0) {
+    // Both operands may have constant initial values, e.g. -2 <= i.
+    // A temporary computing the bound is not an induction variable.
+    auto writtenInBody = [&](SymbolId symbol) {
+        for (const auto& block : fn.blocks) {
+            if (!hasLoop(*block, region.id) || block->id == region.condition_prelude) continue;
+            for (const auto& stmt : block->stmts)
+                if (assignedRoot(stmt) == symbol) return true;
+        }
+        return false;
+    };
+    if (lhs_var >= 0 && !(rhs_var >= 0 && writtenInBody(rhs_var) && !writtenInBody(lhs_var))) {
         auto rhs_const = constantOf(cond_op->operands[1], header_env);
         if (rhs_const) {
             var = lhs_var;
@@ -848,8 +900,17 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
 
     LoopAnalysis analysis;
     analysis.var = var;
-    analysis.type = init.type;
-    analysis.init = init.value;
+    // S3 storage is unsigned. The comparison operand retains the source
+    // signedness, including when the induction variable is on the right.
+    const auto& induction = cond_op->operands[var_on_lhs ? 0 : 1];
+    const auto& storage = counter(induction);
+    analysis.type = storage.type;
+    analysis.type.is_signed |= storage.signed_view;
+    TypeInfo comparison = induction.type;
+    comparison.is_signed |= induction.signed_view;
+    if (comparison.is_signed && typeWidth(comparison) > 64)
+        fail("Signed loop comparison exceeds 64 bits");
+    analysis.init = init.value & maskForWidth(typeWidth(analysis.type));
     analysis.compare = cmp;
     analysis.bound = bound.value;
     analysis.step_delta = body_delta.backedge_delta;
@@ -857,7 +918,8 @@ std::optional<LoopAnalysis> analyzeLoop(const FunctionCFG& fn,
     analysis.body_entry_states = std::move(body_delta.entry_states);
 
     auto cond = [&](std::uint64_t value) {
-        return evalLoopCondition(analysis.compare, value, analysis.bound, analysis.type);
+        const auto promoted = static_cast<std::uint64_t>(signedValue(value, analysis.type));
+        return evalLoopCondition(analysis.compare, promoted, analysis.bound, comparison);
     };
     auto step_next = [&](std::uint64_t value) {
         return advanceInduction(value, analysis.step_delta, analysis.type);
@@ -1075,11 +1137,6 @@ std::vector<LoopRegionId> parentLoopStack(const FunctionCFG& fn, const LoopRegio
     return out;
 }
 
-bool edgeTargetsLoopBreak(const CFGEdge& edge, const LoopRegion& region) {
-    return edge.to == region.exit &&
-           (edge.kind == EdgeKind::Break || edge.label == "break");
-}
-
 bool loopHasBreak(const FunctionCFG& fn,
                   const LoopRegion& region,
                   const std::set<BlockId>& loop_blocks) {
@@ -1087,7 +1144,9 @@ bool loopHasBreak(const FunctionCFG& fn,
         if (id == region.condition || id == region.condition_prelude) continue;
         const auto& block = *fn.blocks[static_cast<std::size_t>(id)];
         for (const auto& edge : block.successors) {
-            if (edgeTargetsLoopBreak(edge, region)) return true;
+            // Rebuilding edges after expanding another loop turns break
+            // labels into ordinary jumps. Only the test has a normal exit.
+            if (edge.to == region.exit) return true;
         }
     }
     return false;
@@ -1242,7 +1301,7 @@ void rewriteCloneTerminatorTargets(Terminator& term,
 Operand inductionLiteralAt(std::uint64_t iteration_value,
                            std::int64_t delta,
                            const TypeInfo& type) {
-    return literalOperand(wrapValue(signedValue(iteration_value, type) + delta, type), type);
+    return literalOperand(advanceInduction(iteration_value, delta, type), type);
 }
 
 Operand literalForDeltaValue(std::uint64_t iteration_value,
@@ -1252,8 +1311,8 @@ Operand literalForDeltaValue(std::uint64_t iteration_value,
         return literalOperand(wrapValue(value.constant, value.type), value.type);
     }
     return literalOperand(
-        wrapValue(signedValue(iteration_value, analysis.type) + value.delta,
-                  value.type),
+        advanceInduction(static_cast<std::uint64_t>(signedValue(iteration_value, analysis.type)),
+                         value.delta, value.type),
         value.type);
 }
 
@@ -1334,16 +1393,18 @@ Terminator cloneAndRewriteTerminator(const Terminator& term,
                                      const LoopAnalysis& analysis,
                                      std::uint64_t iteration_value) {
     auto out = term;
-    replaceOperandDerived(out.condition, state, analysis, iteration_value);
-    replaceOperandDerived(out.switch_value, state, analysis, iteration_value);
+    // Array subscripts are shared pointers. Substituting an induction value
+    // in a shallow copy would freeze the original CFG at the first index.
+    auto rewrite = [&](Operand& operand) {
+        operand = deepCopyOperand(operand);
+        replaceOperandDerived(operand, state, analysis, iteration_value);
+    };
+    rewrite(out.condition);
+    rewrite(out.switch_value);
     for (auto& target : out.switch_targets) {
-        if (target.value) {
-            replaceOperandDerived(target.value.value(), state, analysis, iteration_value);
-        }
+        if (target.value) rewrite(*target.value);
     }
-    if (out.return_value) {
-        replaceOperandDerived(out.return_value.value(), state, analysis, iteration_value);
-    }
+    if (out.return_value) rewrite(*out.return_value);
     return out;
 }
 
@@ -1518,7 +1579,11 @@ void unrollFunction(FunctionCFG& fn,
         auto region_it = std::max_element(
             fn.loop_regions.begin(),
             fn.loop_regions.end(),
-            [](const LoopRegion& a, const LoopRegion& b) { return a.id < b.id; });
+            [&](const LoopRegion& a, const LoopRegion& b) {
+                auto depth = [&](const LoopRegion& r) { return fn.blocks[r.body]->loop_stack.size(); };
+                // Expand inner loops first, siblings in source order.
+                return depth(a) == depth(b) ? a.id > b.id : depth(a) < depth(b);
+            });
         LoopRegion region = *region_it;
         ErrorContextGuard guard("s5unroll", DebugLoc{},
                                 "unrolling loop " + std::to_string(region.id) +

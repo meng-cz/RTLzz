@@ -16,6 +16,7 @@ struct Result {
     std::string input_mlir_path;
     std::string optimized_mlir_path;
     std::string stderr_path;
+    std::unordered_map<beir::NodeId, std::vector<std::string>> aliases;
 
     bool ok() const { return error.empty(); }
 };

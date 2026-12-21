@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend/beopt_structure.hpp"
+#include "backend/beopt_predicate.hpp"
 #include <map>
 #include <set>
 
@@ -14,13 +15,13 @@ namespace case_guard_detail {
 class Guards {
     using Id = unsigned;
     struct Node { Id a = 0, b = 0; Operand atom; int bit = -1; bool conjunction = false; };
-    Program& program_;
+    MutableProgram& graph_;
     unsigned limit_;
     std::vector<Node> nodes_{Node{}};
     std::map<std::pair<Id, Id>, Id> ands_;
     struct AtomLess {
         bool operator()(const std::pair<Operand,int>& a, const std::pair<Operand,int>& b) const {
-            if (!predicate_detail::sameOperand(a.first,b.first))
+            if (!identicalOperand(a.first,b.first))
                 return predicate_detail::operandLess(a.first,b.first);
             return a.second < b.second;
         }
@@ -72,7 +73,7 @@ class Guards {
             return limb < value.constant.limbs.size()
                 ? ((value.constant.limbs[limb] >> (index % 64)) & 1u) : 0;
         }
-        const auto* op = predicate_detail::symbolDriver(value,program_);
+        const auto* op = graph_.program().driverOf(value);
         if (op && op->operands.size() == 1) {
             const auto& source = op->operands[0];
             if (op->kind == OperationKind::Assign && source.type.width == value.type.width)
@@ -97,7 +98,7 @@ class Guards {
             return it->second;
         if (depth > limit_) return atom(value);
         Id result = atom(value);
-        const auto* op = predicate_detail::symbolDriver(value,program_);
+        const auto* op = graph_.program().driverOf(value);
         if (op) {
             if (op->kind == OperationKind::Assign && op->operands.size() == 1 && op->operands[0].type.width == 1)
                 result = convert(op->operands[0],depth+1);
@@ -211,7 +212,7 @@ class Guards {
             if (found==decoders_.end()) {
                 Operand literal; literal.kind=OperandKind::Literal; literal.type=source.type;
                 literal.constant.width=source.type.width; literal.constant.limbs={group.value};
-                auto value=structure_detail::emit(program_,OperationKind::Binary,OpCode::Eq,
+                auto value=structure_detail::emit(graph_,OperationKind::Binary,OpCode::Eq,
                                                   {1,{}},{source,literal},debug_);
                 found=decoders_.emplace(key,value).first;
             }
@@ -220,7 +221,7 @@ class Guards {
         }
         if (values.empty()) return std::nullopt;
         for (Id term:terms) values.push_back(emit(term));
-        return structure_detail::balanced(program_,std::move(values),OpCode::BitAnd,{1,{}},debug_);
+        return structure_detail::balanced(graph_,std::move(values),OpCode::BitAnd,{1,{}},debug_);
     }
     Operand emit(Id id) {
         if (auto it=emitted_.find(id); it!=emitted_.end()) return it->second;
@@ -235,29 +236,29 @@ class Guards {
             const auto node=nodes_[id/2];
             if (node.conjunction) {
                 const auto a=emit(node.a^1u), b=emit(node.b^1u);
-                result=structure_detail::emit(program_,OperationKind::Binary,OpCode::BitOr,{1,{}},{a,b},debug_);
+                result=structure_detail::emit(graph_,OperationKind::Binary,OpCode::BitOr,{1,{}},{a,b},debug_);
             } else {
                 const auto value=emit(id^1u);
-                result=structure_detail::emit(program_,OperationKind::Unary,OpCode::LogicNot,{1,{}},{value},debug_);
+                result=structure_detail::emit(graph_,OperationKind::Unary,OpCode::LogicNot,{1,{}},{value},debug_);
             }
         } else if (exclusion_roots_.count(id)) {
             const auto prefix=emit(id^1u);
-            result=structure_detail::emit(program_,OperationKind::Unary,OpCode::LogicNot,{1,{}},{prefix},debug_);
+            result=structure_detail::emit(graph_,OperationKind::Unary,OpCode::LogicNot,{1,{}},{prefix},debug_);
         } else {
             const auto node=nodes_[id/2];
             if (node.conjunction) {
                 const auto a=emit(node.a), b=emit(node.b);
-                result=structure_detail::emit(program_,OperationKind::Binary,OpCode::BitAnd,{1,{}},{a,b},debug_);
+                result=structure_detail::emit(graph_,OperationKind::Binary,OpCode::BitAnd,{1,{}},{a,b},debug_);
             } else if (node.bit>=0) {
                 Operation op; op.kind=OperationKind::BitSelect; op.type={1,{}};
                 op.bit=node.bit; op.operands={node.atom}; op.debug=debug_;
-                result=width_detail::appendTemp(program_,op.type,std::move(op),"case guard selector bit");
+                result=graph_.appendTemp({1,{}},std::move(op),"case guard selector bit");
             } else result=node.atom;
         }
         emitted_[id]=result; return result;
     }
 public:
-    Guards(Program& program,unsigned limit):program_(program),limit_(limit) {}
+    Guards(MutableProgram& graph,unsigned limit):graph_(graph),limit_(limit) {}
     void runCase(Operation& op) {
         debug_=op.debug;
         addDebugMessage(debug_,"case guard cofactored under retained path facts; balanced exclusion prefixes");
@@ -280,19 +281,19 @@ public:
 // must not reintroduce serial prefix sharing after this final construction.
 inline bool simplifyCaseGuards(MutableProgram& graph,unsigned max_terms=4096) {
     auto& program=graph.program();
-    case_guard_detail::Guards guards(program,std::min(max_terms,16384u));
-    const auto live=structure_detail::reachable(graph);
+    case_guard_detail::Guards guards(graph,std::min(max_terms,16384u));
+    const auto live=graph.liveNodes();
     std::vector<std::pair<NodeId,Operation>> replacements;
     const auto count=program.signals.size();
     for (NodeId id=0;id<count;++id) {
-        if (!live.count(id) || !program.signal(id).driver ||
+        if (!live[id] || !program.signal(id).driver ||
             program.signal(id).driver->kind!=OperationKind::Case) continue;
         auto op=*program.signal(id).driver;
         guards.runCase(op);
         replacements.emplace_back(id,std::move(op));
     }
-    for (auto& entry:replacements) program.signal(entry.first).driver=std::move(entry.second);
-    if (!replacements.empty()) graph.markValueFactsDirty();
+    for (auto& entry:replacements)
+        graph.replaceDriver(entry.first, std::move(entry.second), "simplified case guards");
     return !replacements.empty();
 }
 } // namespace pred::beir::opt

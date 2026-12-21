@@ -523,6 +523,89 @@ static void readonlyCheckDoesNotAcceptComplexUnprovenGuard() {
     CHECK(failed);
 }
 
+// A scan with early exit reaches the last slot iff no earlier (x[i],y[i])
+// pair matched. SSA numbers all x before all y, so a BDD must remember
+// every subset of x. Exercise the budget on both proof and counterexample.
+static void readonlyCheckGroupedEarlyExitGuards() {
+    using namespace s10predicate;
+    constexpr int slots = 18;
+    S10PredicateProgram program;
+    program.name = "early_exit";
+    auto value = [&](S10ValueKind kind, S10Type type) {
+        const int id = static_cast<int>(program.values.size());
+        program.values.push_back(predS10Value(id, -1, -1, type, kind, "v" + std::to_string(id)));
+        return predValue(id, type);
+    };
+    for (int i = 0; i < 2 * slots; ++i) value(S10ValueKind::Initial, boolType());
+    auto op = [&](S10OpKind kind, std::vector<S10Operand> args) {
+        auto out = value(S10ValueKind::Generated, boolType());
+        S10Definition def;
+        def.kind = S10DefKind::Op;
+        def.target = out.value;
+        def.guard = predLiteral(1, boolType());
+        def.op.kind = kind;
+        def.op.result_width = 1;
+        def.op.operands = std::move(args);
+        program.definitions.push_back(std::move(def));
+        return out;
+    };
+    auto active = predLiteral(1, boolType());
+    for (int i = 0; i < slots; ++i) {
+        auto hit = op(S10OpKind::BoolAnd, {predValue(i, boolType()), predValue(i + slots, boolType())});
+        active = op(S10OpKind::BoolAnd, {active, op(S10OpKind::LogicalNot, {hit})});
+    }
+    const auto nx = op(S10OpKind::LogicalNot, {predValue(slots - 1, boolType())});
+    const auto y = predValue(2 * slots - 1, boolType());
+    const auto ny = op(S10OpKind::LogicalNot, {y});
+    const auto safe = op(S10OpKind::BoolOr, {nx, ny});
+    const auto unsafe = op(S10OpKind::BoolOr, {nx, y});
+    auto read = [&](S10Operand guard) {
+        S10Definition def;
+        def.kind = S10DefKind::Assign;
+        def.target = value(S10ValueKind::Generated, intType(8)).value;
+        def.guard = guard;
+        def.value = predLiteral(7, intType(8));
+        program.definitions.push_back(def);
+        def.guard = active;
+        def.value = predValue(def.target, intType(8));
+        def.target = value(S10ValueKind::Generated, intType(8)).value;
+        program.definitions.push_back(def);
+    };
+    // A previous exit may be joined with one arm before the other.
+    // With the same condition the join covers safe. Changing the
+    // second arm to a different slot must not widen coverage. Test
+    // one extra exit (ROB) and an extra exit on each arm (issue).
+    auto joined = [&](int slot, bool two_exits) {
+        auto left = op(S10OpKind::BoolAnd, {safe, predValue(0, boolType())});
+        auto right = op(S10OpKind::BoolAnd,
+                        {safe, op(S10OpKind::LogicalNot, {predValue(slot, boolType())})});
+        if (two_exits)
+            right = op(S10OpKind::BoolOr, {right, predValue(slots, boolType())});
+        return op(S10OpKind::BoolOr, {op(S10OpKind::BoolOr, {left, y}), right});
+    };
+    const auto complete = joined(0, false);
+    const auto complete_pair = joined(0, true);
+    const auto incomplete = joined(1, false);
+    const auto incomplete_pair = joined(1, true);
+    read(safe);
+    read(complete);
+    read(complete_pair);
+    verifyPredicateProgram(program);
+    // Counterexamples respectively have x[0]=0, x[1]=1, all y=0,
+    // and x[last]=1, y[last]=0 with no earlier hit.
+    const auto good = program;
+    for (const auto& guard : {incomplete, incomplete_pair, unsafe}) {
+        program = good;
+        read(guard);
+        try {
+            verifyPredicateProgram(program);
+            CHECK(false);
+        } catch (const RTLZZException& ex) {
+            CHECK(std::string(ex.what()).find("guarded read outside value definition coverage") != std::string::npos);
+        }
+    }
+}
+
 int main() {
     straightLineUsesTrueGuard();
     branchPhiLowersToMux();
@@ -532,5 +615,6 @@ int main() {
     readonlyCheckRejectsGuardedReadOutsideCoverage();
     readonlyCheckProvesBoolMuxWithoutWideningCoverage();
     readonlyCheckDoesNotAcceptComplexUnprovenGuard();
+    readonlyCheckGroupedEarlyExitGuards();
     return 0;
 }

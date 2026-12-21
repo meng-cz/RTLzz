@@ -83,13 +83,15 @@ std::string sanitizeName(std::string text) {
     return text;
 }
 
-std::string uniqueSymbolName(const FunctionCFG& fn, const std::string& base) {
-    std::unordered_set<std::string> used;
-    for (const auto& symbol : fn.symbols) used.insert(symbol.name);
-    if (!used.count(base)) return base;
+// Per caller: a nested helper has its own naming scope. Claim a name
+// when it is chosen, including synthetic temporaries for reference indices.
+using UsedNames = std::unordered_set<std::string>;
+
+std::string uniqueSymbolName(UsedNames& used, const std::string& base) {
+    if (used.insert(base).second) return base;
     for (int i = 0;; ++i) {
         std::string candidate = base + std::to_string(i);
-        if (!used.count(candidate)) return candidate;
+        if (used.insert(candidate).second) return candidate;
     }
 }
 
@@ -226,8 +228,16 @@ Operand cloneOperand(const Operand& in) {
     return out;
 }
 
-LValue applyLValueBinding(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
+Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
+                            const SymbolMap& map, bool preserve_signed_view = false);
+
+LValue remapLValue(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
     LValue out = cloneLValue(input);
+    // Only the suffix belongs to the callee. Indices in the aliased
+    // prefix already refer to caller symbols, whose numeric IDs may overlap.
+    for (auto& access : out.accesses) {
+        if (access.index) *access.index = applyOperandBinding(fn, *access.index, map);
+    }
     auto found = map.find(input.root_symbol);
     if (found != map.end()) {
         const auto& binding = found->second;
@@ -242,29 +252,7 @@ LValue applyLValueBinding(const FunctionCFG& fn, const LValue& input, const Symb
             out = std::move(alias);
         }
     }
-    for (auto& access : out.accesses) {
-        if (access.index) {
-            *access.index = cloneOperand(*access.index);
-            Operand remapped = *access.index;
-            if (remapped.kind == OperandKind::Var ||
-                remapped.kind == OperandKind::LValueRead) {
-                // Re-enter through applyOperandBinding below without a forward
-                // declaration cycle in the public helper shape.
-            }
-        }
-    }
     return out;
-}
-
-Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
-                            const SymbolMap& map, bool preserve_signed_view = false);
-
-void remapLValueAccessOperands(const FunctionCFG& fn, LValue& value, const SymbolMap& map) {
-    for (auto& access : value.accesses) {
-        if (access.index) {
-            *access.index = applyOperandBinding(fn, *access.index, map);
-        }
-    }
 }
 
 Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
@@ -279,25 +267,17 @@ Operand applyOperandBinding(const FunctionCFG& fn, const Operand& input,
             return result;
         }
         LValue alias = cloneLValue(binding.alias);
-        remapLValueAccessOperands(fn, alias, map);
         Operand result = lvalueOperand(std::move(alias));
         result.signed_view = preserve_signed_view && input.signed_view;
         return result;
     }
     if (input.kind == OperandKind::LValueRead) {
-        LValue lv = applyLValueBinding(fn, input.lvalue, map);
-        remapLValueAccessOperands(fn, lv, map);
+        LValue lv = remapLValue(fn, input.lvalue, map);
         Operand result = lvalueOperand(std::move(lv));
         result.signed_view = preserve_signed_view && input.signed_view;
         return result;
     }
     return input;
-}
-
-LValue remapLValue(const FunctionCFG& fn, const LValue& input, const SymbolMap& map) {
-    LValue out = applyLValueBinding(fn, input, map);
-    remapLValueAccessOperands(fn, out, map);
-    return out;
 }
 
 S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMap& map);
@@ -325,7 +305,9 @@ S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMa
         }
     }
     out->target = remapLValue(fn, stmt->target, map);
-    out->value = applyOperandBinding(fn, stmt->value, map);
+    // A widening assignment or constructor also consumes the source view.
+    // Losing it here turns Int<16>(byte.sint()) into a zero extension.
+    out->value = applyOperandBinding(fn, stmt->value, map, stmt->kind == S3StmtKind::Assign);
     for (std::size_t index = 0; index < out->op.operands.size(); ++index) {
         // S3 records signedness at each use, including explicit signed casts.
         // Rebinding a parameter must preserve it for the operations that accept
@@ -348,7 +330,8 @@ S3StmtPtr remapStmt(const FunctionCFG& fn, const S3StmtPtr& stmt, const SymbolMa
         out->op.operands[index] = std::move(operand);
     }
     if (stmt->call_result) out->call_result = remapLValue(fn, stmt->call_result.value(), map);
-    for (auto& arg : out->args) arg = applyOperandBinding(fn, arg, map);
+    for (auto& arg : out->args)
+        arg = applyOperandBinding(fn, arg, map, stmt->kind == S3StmtKind::Construct);
     out->condition = applyOperandBinding(fn, stmt->condition, map);
     out->condition_prelude = remapStmtList(fn, stmt->condition_prelude, map);
     out->then_body = remapStmtList(fn, stmt->then_body, map);
@@ -489,14 +472,14 @@ BasicBlock* appendBlock(FunctionCFG& fn) {
     return out;
 }
 
-SymbolInfo cloneSymbol(FunctionCFG& caller,
+SymbolInfo cloneSymbol(FunctionCFG& caller, UsedNames& used,
                        const FunctionCFG& callee,
                        SymbolId old_symbol,
                        const std::string& site_prefix,
                        bool cloned_param) {
     SymbolInfo info = symbolInfo(callee, old_symbol);
     info.id = static_cast<SymbolId>(caller.symbols.size());
-    info.name = uniqueSymbolName(caller, site_prefix + "_" + sanitizeName(info.name) + "_");
+    info.name = uniqueSymbolName(used, site_prefix + "_" + sanitizeName(info.name) + "_");
     info.declaring_scope = -1;
     info.source_valid_scope_ids.clear();
     info.is_param = false;
@@ -538,7 +521,7 @@ public:
         InlinedCFGProgram out;
         out.struct_fields = input_.struct_fields;
         out.struct_constructors = input_.struct_constructors;
-        out.top = convertFunction(top);
+        out.top = convertFunction(std::move(top));
         verifyInlinedFunction(out.top);
         return out;
     }
@@ -656,29 +639,29 @@ private:
         return inserted.first->second;
     }
 
-    bool inlineFunction(FunctionCFG& fn, int depth) {
-        bool changed = false;
-        for (;;) {
-            bool inlined_one = false;
-            for (std::size_t bi = 0; bi < fn.blocks.size() && !inlined_one; ++bi) {
-                auto& block = *fn.blocks[bi];
-                for (std::size_t si = 0; si < block.stmts.size(); ++si) {
-                    const auto& cfg_stmt = block.stmts[si];
-                    if (!cfg_stmt.stmt || cfg_stmt.stmt->kind != S3StmtKind::Call) continue;
-                    ResolvedCallee resolved = resolve(*cfg_stmt.stmt);
-                    const FunctionCFG& callee = fullyInlinedCallee(resolved, depth + 1);
-                    inlineSite(fn, block.id, si, callee, *cfg_stmt.stmt);
-                    changed = true;
-                    inlined_one = true;
-                    break;
-                }
+    void inlineFunction(FunctionCFG& fn, int depth) {
+        UsedNames used;
+        for (const auto& symbol : fn.symbols) used.insert(symbol.name);
+        const auto original_blocks = fn.blocks.size();
+        // Splitting a call leaves a call-free prefix. Its continuation is
+        // appended, so a forward scan also visits every subsequent call in
+        // the original expansion order. Edges are only needed after the scan.
+        for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            auto& block = *fn.blocks[bi];
+            for (std::size_t si = 0; si < block.stmts.size(); ++si) {
+                const auto& stmt = block.stmts[si].stmt;
+                if (!stmt || stmt->kind != S3StmtKind::Call) continue;
+                auto call = stmt; // keep alive across removal from the block
+                ResolvedCallee resolved = resolve(*call);
+                const FunctionCFG& callee = fullyInlinedCallee(resolved, depth + 1);
+                inlineSite(fn, used, block.id, si, callee, *call);
+                break;
             }
-            if (!inlined_one) break;
         }
-        return changed;
+        if (fn.blocks.size() != original_blocks) rebuildEdges(fn);
     }
 
-    void inlineSite(FunctionCFG& caller,
+    void inlineSite(FunctionCFG& caller, UsedNames& used,
                     BlockId call_block_id,
                     std::size_t stmt_index,
                     const FunctionCFG& callee,
@@ -703,11 +686,11 @@ private:
         SymbolMap symbol_map;
         std::string site_prefix = "__s6_" + sanitizeName(callee.name) + "_" +
                                   std::to_string(call_site_counter_++);
-        bindParams(caller, callee, call_stmt, site_prefix, symbol_map, *binding);
+        bindParams(caller, used, callee, call_stmt, site_prefix, symbol_map, *binding);
 
         for (const auto& symbol : callee.symbols) {
             if (symbol_map.count(symbol.id)) continue;
-            SymbolInfo cloned = cloneSymbol(caller, callee, symbol.id, site_prefix, false);
+            SymbolInfo cloned = cloneSymbol(caller, used, callee, symbol.id, site_prefix, false);
             symbol_map[symbol.id] = SymbolBinding{SymbolBinding::Kind::FreshSymbol,
                                                   cloned.id, {}};
         }
@@ -720,16 +703,45 @@ private:
 
         bool needs_writeback = call_stmt.call_result.has_value() && !isVoidType(callee.return_type);
         auto* writeback = needs_writeback ? appendBlock(caller) : nullptr;
+        auto site = std::make_shared<const DebugLoc>(call_stmt.debug_loc);
+        // The cached callee may already contain nested inlines. Append the
+        // outer frame without modifying the cache or losing the inner call.
+        std::unordered_map<const DebugLoc*, std::shared_ptr<const DebugLoc>> frames;
+        auto extend = [&](auto&& self, const std::shared_ptr<const DebugLoc>& frame)
+            -> std::shared_ptr<const DebugLoc> {
+            if (!frame) return site;
+            auto found = frames.find(frame.get());
+            if (found != frames.end()) return found->second;
+            auto copy = std::make_shared<DebugLoc>(*frame);
+            copy->inlined_at = self(self, frame->inlined_at);
+            frames.emplace(frame.get(), copy);
+            return copy;
+        };
 
         for (const auto& old_block : callee.blocks) {
             auto& clone = *caller.blocks[static_cast<std::size_t>(block_map.at(old_block->id))];
             clone.stmts.clear();
             clone.loop_stack.clear();
             for (const auto& stmt : old_block->stmts) {
-                clone.stmts.push_back(CFGStmt{stmt.kind, remapStmt(caller, stmt.stmt, symbol_map)});
+                auto mapped = remapStmt(caller, stmt.stmt, symbol_map);
+                if (mapped) {
+                    if (mapped->debug_loc.valid())
+                        mapped->debug_loc.inlined_at = extend(extend, mapped->debug_loc.inlined_at);
+                    else
+                        mapped->debug_loc = *site;
+                    if (mapped->op.debug_loc.valid())
+                        mapped->op.debug_loc.inlined_at = extend(extend, mapped->op.debug_loc.inlined_at);
+                    else
+                        mapped->op.debug_loc = mapped->debug_loc;
+                }
+                clone.stmts.push_back(CFGStmt{stmt.kind, std::move(mapped)});
             }
             clone.terminator = remapTerminator(caller, old_block->terminator,
                                                symbol_map, block_map, callee.exit);
+            auto &condition = clone.terminator.condition.debug_loc;
+            condition.inlined_at = extend(extend, condition.inlined_at);
+            auto &selector = clone.terminator.switch_value.debug_loc;
+            selector.inlined_at = extend(extend, selector.inlined_at);
             if (old_block->id == callee.exit) {
                 setJump(clone, writeback ? writeback->id : continuation->id);
             }
@@ -761,7 +773,6 @@ private:
 
         setJump(*binding, block_map.at(callee.entry));
         setJump(call_block, binding->id);
-        rebuildEdges(caller);
 
         InlineSummary summary;
         summary.caller = caller.name;
@@ -775,7 +786,7 @@ private:
         }
     }
 
-    void bindParams(FunctionCFG& caller,
+    void bindParams(FunctionCFG& caller, UsedNames& used,
                     const FunctionCFG& callee,
                     const S3Stmt& call_stmt,
                     const std::string& site_prefix,
@@ -800,6 +811,22 @@ private:
                 param.direction == ParamDirection::Output ||
                 const_ref_alias) {
                 LValue alias = operandAsAliasLValue(call_stmt.args[i], param);
+                // Binding a reference fixes the selected element even if the
+                // callee later mutates the index through a different reference.
+                for (auto& access : alias.accesses) {
+                    if (!access.index || access.index->kind == OperandKind::Literal) continue;
+                    SymbolInfo index;
+                    index.id = static_cast<SymbolId>(caller.symbols.size());
+                    index.name = uniqueSymbolName(used, site_prefix + "_ref_index_");
+                    index.type = access.index->type;
+                    index.debug_loc = call_stmt.debug_loc;
+                    index.is_temp = true;
+                    caller.symbols.push_back(index);
+                    binding.stmts.push_back(CFGStmt{CFGStmtKind::Decl, makeDecl(index)});
+                    binding.stmts.push_back(CFGStmt{CFGStmtKind::Assign,
+                        makeAssign(symbolLValue(index), cloneOperand(*access.index), index.debug_loc)});
+                    access.index = std::make_shared<Operand>(varOperand(index));
+                }
                 symbol_map[*param_symbol] = SymbolBinding{
                     SymbolBinding::Kind::AliasLValue, -1, std::move(alias)};
                 continue;
@@ -809,7 +836,7 @@ private:
                 fail("Pointer/RValueRef parameter reached S6 inline: " + param.name,
                      call_stmt.debug_loc);
             }
-            SymbolInfo cloned = cloneSymbol(caller, callee, *param_symbol, site_prefix, true);
+            SymbolInfo cloned = cloneSymbol(caller, used, callee, *param_symbol, site_prefix, true);
             symbol_map[*param_symbol] = SymbolBinding{SymbolBinding::Kind::FreshSymbol,
                                                       cloned.id, {}};
             binding.stmts.push_back(CFGStmt{CFGStmtKind::Decl, makeDecl(cloned)});
@@ -956,23 +983,24 @@ private:
         }
     }
 
-    InlinedFunction convertFunction(const FunctionCFG& fn) const {
+    InlinedFunction convertFunction(FunctionCFG&& fn) const {
         InlinedFunction out;
-        out.name = fn.name;
-        out.return_type = fn.return_type;
-        out.params = fn.params;
-        out.symbols = fn.symbols;
+        out.name = std::move(fn.name);
+        out.return_type = std::move(fn.return_type);
+        out.params = std::move(fn.params);
+        out.symbols = std::move(fn.symbols);
         out.entry = fn.entry;
         out.exit = fn.exit;
-        out.return_slot = fn.return_slot;
+        out.return_slot = std::move(fn.return_slot);
         out.return_slot_symbol = fn.return_slot_symbol;
-        for (const auto& block : fn.blocks) {
+        out.blocks.reserve(fn.blocks.size());
+        for (auto& block : fn.blocks) {
             auto converted = std::make_unique<InlinedBasicBlock>();
             converted->id = block->id;
-            converted->stmts = block->stmts;
-            converted->terminator = block->terminator;
-            converted->successors = block->successors;
-            converted->predecessors = block->predecessors;
+            converted->stmts = std::move(block->stmts);
+            converted->terminator = std::move(block->terminator);
+            converted->successors = std::move(block->successors);
+            converted->predecessors = std::move(block->predecessors);
             out.blocks.push_back(std::move(converted));
         }
         return out;

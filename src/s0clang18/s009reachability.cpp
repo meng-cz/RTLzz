@@ -323,6 +323,15 @@ private:
             collectTemplateValues(const_eval_, function, loc, diagnostics);
         std::string stable_name = stableNameFor(function, kind, template_values, loc);
 
+        // Preserve Clang's overload choice even when S3 normalizes both
+        // parameter types to the same bit width.
+        if (graph_.function_by_stable_name.count(stable_name)) {
+            const auto base = stable_name;
+            unsigned suffix = 1;
+            do {
+                stable_name = base + "__overload_" + std::to_string(suffix++);
+            } while (graph_.function_by_stable_name.count(stable_name));
+        }
         FunctionEntity entity;
         entity.id = static_cast<SemanticEntityId>(graph_.functions.size());
         entity.kind = kind;

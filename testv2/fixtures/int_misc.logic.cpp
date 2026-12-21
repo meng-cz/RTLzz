@@ -75,6 +75,12 @@ Int<32> signed_shift_result;
 bool cmp_unsigned;
 #pragma output_port cmp_signed
 bool cmp_signed;
+#pragma output_port cmp_signed_left
+bool cmp_signed_left;
+#pragma output_port cmp_signed_right
+bool cmp_signed_right;
+#pragma output_port cmp_mixed_wide
+bool cmp_mixed_wide;
 #pragma output_port cmp_eq_mix
 bool cmp_eq_mix;
 #pragma output_port range_static
@@ -99,6 +105,8 @@ bool reduce_parity;
 Int<16> cast_unsigned;
 #pragma output_port cast_signed
 Int<16> cast_signed;
+#pragma output_port inline_signed
+Int<32> inline_signed;
 #pragma output_port cast_trunc
 Int<8> cast_trunc;
 #pragma output_port enum_unsigned_value
@@ -324,7 +332,14 @@ Int<16> width_widened_narrow_arithmetic;
 #pragma output_port width_widened_variable_small
 Int<4> width_widened_variable_small;
 
+Int<32> extend_in_helper(Int<8> byte) {
+    Int<16> assigned;
+    assigned = byte.sint();
+    return Cat(Int<16>(byte.sint()), assigned);
+}
+
 void hls_main() {
+    inline_signed = extend_in_helper(a);
     constexpr int LOW_BITS = 8;
     constexpr int MID_LO = 8;
     constexpr int WORD_BITS = 16;
@@ -351,6 +366,9 @@ void hls_main() {
 
     cmp_unsigned = a > b;
     cmp_signed = a.sint() < b.sint();
+    cmp_signed_left = a.sint() >= b;
+    cmp_signed_right = a <= b.sint();
+    cmp_mixed_wide = wide_a.sint() < wide_b;
     cmp_eq_mix = (a == Int<8>(word.at<7, 0>())) != sel;
     Int<16> patched = word;
     patched.at<7, 0>() = b;

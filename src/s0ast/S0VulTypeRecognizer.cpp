@@ -220,7 +220,8 @@ std::optional<TypeInfo> recognizeStdArrayType(
 }
 
 std::optional<TypeInfo> recognizeBuiltinFixedWidth(CXType type) {
-    if (type.kind == CXType_Record || type.kind == CXType_Elaborated) {
+    // Clang also wraps names such as uint32_t in CXType_Elaborated.
+    if (clang_getCanonicalType(type).kind == CXType_Record) {
         return std::nullopt;
     }
     std::string spelling = typeSpelling(type);
@@ -282,8 +283,7 @@ std::optional<TypeInfo> recognizeBuiltinFixedWidth(CXType type) {
 
 std::optional<TypeInfo> recognizeRecordType(CXType type) {
     CXType canonical = clang_getCanonicalType(type);
-    if (type.kind != CXType_Record && canonical.kind != CXType_Record &&
-        type.kind != CXType_Elaborated) {
+    if (canonical.kind != CXType_Record) {
         return std::nullopt;
     }
     TypeInfo out;

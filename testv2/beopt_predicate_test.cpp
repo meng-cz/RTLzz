@@ -118,6 +118,18 @@ int main() {
     CHECK(retried.impliesDetailed(guardedContext(a, true), {wide_or, true})
           == ProofOutcome::Proven);
 
+    // Deciding a && b == false needs a branch. One visited node is
+    // enough for the opposite polarity, which is solved by propagation.
+    PredicateLimits one_node;
+    one_node.max_sat_search_nodes = 1;
+    PredicateRelations bounded(program, true, one_node);
+    const auto polarities = bounded.classifyDetailed(unconditionalContext(), both);
+    CHECK(polarities.first == ProofOutcome::ResourceLimit);
+    CHECK(polarities.second == ProofOutcome::Counterexample);
+    CHECK(bounded.implies(unconditionalContext(), {both, true}) == Proof::Unknown);
+    CHECK(bounded.impliesDetailed(guardedContext(both, true), {a, true})
+          == ProofOutcome::Proven);
+
     // Compare SAT proofs with exhaustive truth tables on a small mixed formula.
     const auto c = signal(program, "c", 1);
     Operation not_driver;
@@ -172,8 +184,8 @@ int main() {
     Operand large_guard = x;
     for (int i = 0; i < 40; ++i) {
         const auto input = signal(nested, "large_" + std::to_string(i), 1);
-        large_guard = binary(nested, "large_or_" + std::to_string(i),
-                             OpCode::LogicOr, large_guard, input);
+        large_guard = binary(nested, "large_and_" + std::to_string(i),
+                             OpCode::LogicAnd, large_guard, input);
     }
     Operation large_op = inner_op;
     large_op.operands = {large_guard, literal(11, 8), literal(12, 8)};
@@ -205,14 +217,18 @@ int main() {
     CHECK(mayBenefitFromProof(eq1, {guardedContext(eq0, true)}, selector_support));
     MutableProgram limited_graph(nested);
     CHECK(pred::beir::opt::sinkPredicates(limited_graph, {64, 16}));
-    CHECK(limited_graph.program().signal(inner.node).driver->kind == OperationKind::Assign);
+    // Only the nearest consumer guard y applies. x && y reduces to x.
+    CHECK(limited_graph.program().signal(inner.node).driver->kind == OperationKind::Ite);
+    CHECK(limited_graph.program().signal(inner.node).driver->operands[0].node == x.node);
     CHECK(limited_graph.program().signal(large.node).driver->kind == OperationKind::Ite);
     MutableProgram graph(std::move(nested));
     CHECK(pred::beir::opt::sinkPredicates(graph));
     const auto& rewritten = *graph.program().signal(inner.node).driver;
-    CHECK(rewritten.kind == OperationKind::Assign);
-    CHECK(rewritten.operands[0].kind == OperandKind::Literal);
-    CHECK(rewritten.operands[0].constant.toU64() == 9);
+    CHECK(rewritten.kind == OperationKind::Ite);
+    CHECK(rewritten.operands[0].kind == OperandKind::Symbol);
+    CHECK(rewritten.operands[0].node == x.node);
+    CHECK(rewritten.operands[1].constant.toU64() == 9);
+    CHECK(rewritten.operands[2].constant.toU64() == 10);
 
     std::cout << "BEIR predicate tests passed\n";
 }

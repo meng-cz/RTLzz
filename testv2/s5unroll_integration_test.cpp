@@ -1,4 +1,5 @@
 #include "s0ast/S0AST.h"
+#include "s0clang18/s018bridge.hpp"
 #include "s1apinorm/S1APINorm.h"
 #include "s2validate/S2Validate.h"
 #include "s3statementize/S3Statementize.h"
@@ -45,8 +46,7 @@ struct S5SourceRun {
     std::size_t summary_count = 0;
 };
 
-static S5SourceRun runS5FromSource(const std::string& file) {
-    auto ast = parseFixture(file);
+static pred::s4cfg::CFGProgram buildS4(const FunctionAST& ast) {
     auto s1 = pred::s1apinorm::normalizeAPIs(ast);
     if (!s1.ok()) std::cerr << s1.error->formatted << "\n";
     CHECK(s1.ok());
@@ -66,9 +66,15 @@ static S5SourceRun runS5FromSource(const std::string& file) {
     CHECK(s4.ok());
     CHECK(s4.program.has_value());
 
+    return std::move(*s4.program);
+}
+
+static S5SourceRun runS5(const pred::s4cfg::CFGProgram& cfg) {
+    const auto before = pred::s4cfg::debugPrint(cfg);
     pred::s5unroll::UnrollOptions options;
     options.debug_print = true;
-    auto s5 = pred::s5unroll::unrollCFGProgram(s4.program.value(), options);
+    auto s5 = pred::s5unroll::unrollCFGProgram(cfg, options);
+    CHECK(pred::s4cfg::debugPrint(cfg) == before);
     if (!s5.ok()) std::cerr << s5.error->formatted << "\n";
     CHECK(s5.ok());
     CHECK(s5.program.has_value());
@@ -99,6 +105,10 @@ static S5SourceRun runS5FromSource(const std::string& file) {
         }
     }
     return S5SourceRun{s5.debug_text, s5.summaries.size()};
+}
+
+static S5SourceRun runS5FromSource(const std::string& file) {
+    return runS5(buildS4(parseFixture(file)));
 }
 
 static void expectContains(const std::string& text, const std::string& needle) {
@@ -170,7 +180,57 @@ static void sourceNestedDynamicControlUnrollsThroughS5() {
     expectNotContains(debug, "continue:");
 }
 
+static void indexedTerminatorsUseEachIterationsSubscript() {
+    // Use the production frontend for helper calls and nested array reads.
+    pred::s0clang18::Clang18Options options;
+    options.source_name = "testv2/fixtures/coverage/indexed_terminators.logic.cpp";
+    options.top_function = "hls_main";
+    options.clang_args = {"-I.", "-Ithird_party/vulsim/vullib", "-std=c++20"};
+    auto parsed = pred::s0clang18::buildS0ProgramWithClang18(options);
+    if (parsed.error) std::cerr << parsed.error->message << "\n";
+    CHECK(parsed.ok());
+    auto cfg = buildS4(pred::s0ast::surfaceAST(*parsed.program));
+    const auto debug = runS5(cfg).debug;
+    for (int i = 0; i < 4; ++i) {
+        const auto index = "[" + std::to_string(i) + "]";
+        expectContains(debug, "term branch slots" + index + ".busy ?");
+        expectContains(debug, "term switch slots" + index + ".code ");
+        expectContains(debug, "term branch grid[0]" + index + " ?");
+        expectContains(debug, "term branch grid[1]" + index + " ?");
+        expectContains(debug, "term branch slots[order" + index + "].busy ?");
+        expectContains(debug, " = values[" + std::to_string(i + 1) + "]");
+    }
+
+    // Exercise two CFG operands that normal C++ lowering cannot leave indexed.
+    // C++ requires constant case labels and S4 lowers returns to slot writes.
+    for (auto& block : cfg.top.blocks) {
+        auto& term = block->terminator;
+        if (term.kind == pred::s4cfg::TermKind::Switch) {
+            CHECK(!term.switch_targets.empty());
+            term.switch_targets.front().value = term.switch_value;
+        }
+    }
+    CHECK(cfg.helpers.size() == 1);
+    auto& helper = cfg.helpers.front();
+    for (auto& block : helper.blocks) {
+        if (block->stmts.empty()) continue;
+        const auto& last = block->stmts.back();
+        if (last.kind != pred::s4cfg::CFGStmtKind::Assign ||
+            last.stmt->target.root_symbol != helper.return_slot_symbol) continue;
+        block->terminator.kind = pred::s4cfg::TermKind::Return;
+        block->terminator.return_value = last.stmt->value;
+        block->stmts.pop_back();
+    }
+    const auto direct = runS5(cfg).debug;
+    for (int i = 0; i < 4; ++i) {
+        const auto slot = "slots[" + std::to_string(i) + "].code";
+        expectContains(direct, "term switch " + slot + " case " + slot + " ->");
+        expectContains(direct, "term return values[" + std::to_string(i + 1) + "]");
+    }
+}
+
 int main() {
+    indexedTerminatorsUseEachIterationsSubscript();
     sourceLoopsUnrollThroughS5();
     sourceNestedDynamicControlUnrollsThroughS5();
     return 0;

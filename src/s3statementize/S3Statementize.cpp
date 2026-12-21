@@ -765,6 +765,22 @@ private:
         std::vector<S3StmtPtr> prelude;
     };
 
+    template<class Expr>
+    bool prepareBuiltinCast(Operand& operand, const TypeInfo& target, const Expr& source) {
+        if (!source || isBoolSourceType(source->type)) return false;
+        if (operand.type.width == target.width && isSignedOperandUse(target)) {
+            // Builtin signedness is applied by the consuming operation.
+            // It is not an explicit fixint signed view.
+            operand.type = storageType(target);
+            operand.signed_view = false;
+            return true;
+        }
+        // Widen according to the source, even for a conversion from a
+        // negative signed integer to a larger unsigned type.
+        if (operand.type.width < target.width) markSignedSourceUse(operand, source->type);
+        return false;
+    }
+
     LowerResult lowerExpr(const ExprPtr& expr) {
         if (!expr) return {};
         ErrorContextGuard guard("s3statementize", expr->debug_loc, "lowering expression");
@@ -838,18 +854,9 @@ private:
                 result.operand = std::move(value.operand);
                 return result;
             }
-            if (!isBoolSourceType(expr->cast_expr ? expr->cast_expr->type : TypeInfo{}) &&
-                (isSignedOperandUse(expr->cast_type) || isSignedOperandUse(expr->type))) {
-                const int source_width = value.operand.type.width;
-                value.operand.signed_view =
-                    expr->cast_expr && isSignedOperandUse(expr->cast_expr->type);
-                value.operand.type = storageType(expr->cast_type.width > 0 ? expr->cast_type
-                                                                           : expr->type);
-                if (source_width == value.operand.type.width) {
-                    value.operand.signed_view = true;
-                    result.operand = std::move(value.operand);
-                    return result;
-                }
+            if (prepareBuiltinCast(value.operand, target_type, expr->cast_expr)) {
+                result.operand = std::move(value.operand);
+                return result;
             }
             OpExpr op;
             op.kind = OpExpr::Kind::Cast;
@@ -1000,18 +1007,9 @@ private:
                 result.operand = std::move(value.operand);
                 return result;
             }
-            if (!isBoolSourceType(expr->cast_expr ? expr->cast_expr->type : TypeInfo{}) &&
-                (isSignedOperandUse(expr->cast_type) || isSignedOperandUse(expr->type))) {
-                const int source_width = value.operand.type.width;
-                value.operand.signed_view =
-                    expr->cast_expr && isSignedOperandUse(expr->cast_expr->type);
-                value.operand.type = storageType(expr->cast_type.width > 0 ? expr->cast_type
-                                                                           : expr->type);
-                if (source_width == value.operand.type.width) {
-                    value.operand.signed_view = true;
-                    result.operand = std::move(value.operand);
-                    return result;
-                }
+            if (prepareBuiltinCast(value.operand, target_type, expr->cast_expr)) {
+                result.operand = std::move(value.operand);
+                return result;
             }
             OpExpr op;
             op.kind = OpExpr::Kind::Cast;
@@ -1296,34 +1294,39 @@ private:
         return op;
     }
 
-    LowerResult lowerAssignmentExpr(const ExprPtr& expr) {
+    // In C++17 and later the right operand is sequenced before the left.
+    // A variable operand is a deferred read, so freeze it before an index
+    // expression such as i++ can change its value.
+    void appendTargetPrelude(LValueResult& lhs, Operand& value, DebugLoc loc,
+                             std::vector<S3StmtPtr>& out) {
+        if (lhs.prelude.empty()) return;
+        if (value.kind != OperandKind::Literal) {
+            auto temp = tempLValue(value.type, "rhs", loc, out);
+            out.push_back(makeAssign(temp, value, loc));
+            auto snapshot = varOperand(temp.root, temp.root_symbol, temp.type, loc);
+            snapshot.signed_view = value.signed_view;
+            value = std::move(snapshot);
+        }
+        out.insert(out.end(), lhs.prelude.begin(), lhs.prelude.end());
+    }
+
+    template<class Expr>
+    LowerResult lowerAssignmentExpr(const Expr& expr) {
+        auto rhs = lowerExpr(expr->right);
+        auto lhs = lowerLValue(expr->left);
+        appendTargetPrelude(lhs, rhs.operand, expr->debug_loc, rhs.prelude);
+        rhs.prelude.push_back(makeAssign(lhs.lvalue, rhs.operand, expr->debug_loc));
+        rhs.operand = lvalueOperand(std::move(lhs.lvalue));
+        return rhs;
+    }
+
+    template<class Expr>
+    LowerResult lowerCompoundAssignExpr(const Expr& expr) {
         LowerResult result;
         auto rhs = lowerExpr(expr->right);
         result.prelude = std::move(rhs.prelude);
         auto lhs = lowerLValue(expr->left);
-        result.prelude.insert(result.prelude.end(), lhs.prelude.begin(), lhs.prelude.end());
-        result.prelude.push_back(makeAssign(lhs.lvalue, rhs.operand, expr->debug_loc));
-        result.operand = lvalueOperand(std::move(lhs.lvalue));
-        return result;
-    }
-
-    LowerResult lowerAssignmentExpr(const s1apinorm::S1ExprPtr& expr) {
-        LowerResult result;
-        auto rhs = lowerExpr(expr->right);
-        result.prelude = std::move(rhs.prelude);
-        auto lhs = lowerLValue(expr->left);
-        result.prelude.insert(result.prelude.end(), lhs.prelude.begin(), lhs.prelude.end());
-        result.prelude.push_back(makeAssign(lhs.lvalue, rhs.operand, expr->debug_loc));
-        result.operand = lvalueOperand(std::move(lhs.lvalue));
-        return result;
-    }
-
-    LowerResult lowerCompoundAssignExpr(const ExprPtr& expr) {
-        LowerResult result;
-        auto lhs = lowerLValue(expr->left);
-        result.prelude = std::move(lhs.prelude);
-        auto rhs = lowerExpr(expr->right);
-        result.prelude.insert(result.prelude.end(), rhs.prelude.begin(), rhs.prelude.end());
+        appendTargetPrelude(lhs, rhs.operand, expr->debug_loc, result.prelude);
         OpExpr op;
         op.kind = OpExpr::Kind::Binary;
         op.type = storageType(expr->type);
@@ -1331,25 +1334,29 @@ private:
         op.binary_op = parseBinaryOp(compoundBinaryOp(expr->op), expr->debug_loc);
         op.operands.push_back(lvalueOperand(lhs.lvalue));
         op.operands.push_back(std::move(rhs.operand));
-        auto temp = materializeOp(std::move(op), "compound", expr->debug_loc, result.prelude);
-        result.prelude.push_back(makeAssign(lhs.lvalue, temp, expr->debug_loc));
-        result.operand = lvalueOperand(std::move(lhs.lvalue));
-        return result;
-    }
-
-    LowerResult lowerCompoundAssignExpr(const s1apinorm::S1ExprPtr& expr) {
-        LowerResult result;
-        auto lhs = lowerLValue(expr->left);
-        result.prelude = std::move(lhs.prelude);
-        auto rhs = lowerExpr(expr->right);
-        result.prelude.insert(result.prelude.end(), rhs.prelude.begin(), rhs.prelude.end());
-        OpExpr op;
-        op.kind = OpExpr::Kind::Binary;
-        op.type = storageType(expr->type);
-        op.debug_loc = expr->debug_loc;
-        op.binary_op = parseBinaryOp(compoundBinaryOp(expr->op), expr->debug_loc);
-        op.operands.push_back(lvalueOperand(lhs.lvalue));
-        op.operands.push_back(std::move(rhs.operand));
+        if (op.binary_op == BinaryOp::Shr || binaryOpAcceptsSignedUse(op.binary_op))
+            markSignedSourceUse(op.operands[0], expr->left->type);
+        if (binaryOpAcceptsSignedUse(op.binary_op))
+            markSignedSourceUse(op.operands[1], expr->right->type);
+        // Builtin shifts promote the left operand before shifting. In
+        // particular, int8_t(-1) >>= 9 shifts a signed int, not eight bits.
+        if ((op.binary_op == BinaryOp::Shr || op.binary_op == BinaryOp::Shl) &&
+            (expr->left->type.hw_kind == "builtin" || isBoolSourceType(expr->left->type)) &&
+            op.type.width < 32) {
+            OpExpr promote;
+            promote.kind = OpExpr::Kind::Cast;
+            promote.debug_loc = expr->debug_loc;
+            promote.cast_type.hw_kind = "builtin";
+            promote.cast_type.width = 32;
+            promote.cast_type.name = "int";
+            promote.cast_type.is_signed = true;
+            op.type = promote.type = storageType(promote.cast_type);
+            promote.operands.push_back(std::move(op.operands[0]));
+            markSignedSourceUse(promote.operands[0], expr->left->type);
+            op.operands[0] = materializeOp(std::move(promote), "promote", expr->debug_loc,
+                                           result.prelude);
+            op.operands[0].signed_view = op.binary_op == BinaryOp::Shr;
+        }
         auto temp = materializeOp(std::move(op), "compound", expr->debug_loc, result.prelude);
         result.prelude.push_back(makeAssign(lhs.lvalue, temp, expr->debug_loc));
         result.operand = lvalueOperand(std::move(lhs.lvalue));
@@ -1909,7 +1916,7 @@ private:
             if (stmt->assign_value) markSignedSourceUse(rhs.operand, stmt->assign_value->type);
             out.insert(out.end(), rhs.prelude.begin(), rhs.prelude.end());
             auto lhs = lowerLValue(stmt->assign_target);
-            out.insert(out.end(), lhs.prelude.begin(), lhs.prelude.end());
+            appendTargetPrelude(lhs, rhs.operand, stmt->debug_loc, out);
             out.push_back(makeAssign(std::move(lhs.lvalue), std::move(rhs.operand),
                                      stmt->debug_loc));
             return out;
@@ -2139,7 +2146,7 @@ private:
             if (stmt->assign_value) markSignedSourceUse(rhs.operand, stmt->assign_value->type);
             out.insert(out.end(), rhs.prelude.begin(), rhs.prelude.end());
             auto lhs = lowerLValue(stmt->assign_target);
-            out.insert(out.end(), lhs.prelude.begin(), lhs.prelude.end());
+            appendTargetPrelude(lhs, rhs.operand, stmt->debug_loc, out);
             out.push_back(makeAssign(std::move(lhs.lvalue), std::move(rhs.operand),
                                      stmt->debug_loc));
             return out;

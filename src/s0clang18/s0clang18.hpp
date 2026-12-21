@@ -477,7 +477,11 @@ inline StepResult<pred::v2::FunctionAST> buildSurfaceFunctionAST(
                         capture_param.type = capture.type;
                         capture_param.debug_loc = capture.loc;
                         applyParamPassingFromType(capture_param);
-                        if (capture.kind == LambdaCaptureKind::ByCopy) {
+                        if (capture.kind == LambdaCaptureKind::ByCopy && capture.type.is_mutable) {
+                            capture_param.is_reference = true;
+                            capture_param.type.is_reference = true;
+                            capture_param.passing = pred::v2::ParamPassingKind::MutableRef;
+                        } else if (capture.kind == LambdaCaptureKind::ByCopy) {
                             capture_param.is_const = true;
                             capture_param.passing = pred::v2::ParamPassingKind::Value;
                         } else if (capture.kind == LambdaCaptureKind::ByReference) {

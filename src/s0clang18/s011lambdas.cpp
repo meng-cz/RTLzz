@@ -82,6 +82,24 @@ public:
                         SourceLocPolicy loc_policy)
         : session_(session), loc_policy_(std::move(loc_policy)) {}
 
+    bool VisitVarDecl(clang::VarDecl* var) {
+        if (!var->isLocalVarDeclOrParm() || !isInMainSourceFile(session_, var->getLocation()))
+            return true;
+        auto& names = local_names[var->getDeclContext()];
+        if (!names.insert(var->getNameAsString()).second && !llvm::isa<clang::ParmVarDecl>(var))
+            shadowed.emplace(var, "__rtlzz_local_" +
+                std::to_string(var->getLocation().getRawEncoding()) + "_" + var->getNameAsString());
+        if (var->hasInit()) {
+            if (auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(var->getInit()->IgnoreImplicit()))
+                named.insert(lambda);
+        }
+        return true;
+    }
+
+    std::unordered_set<const clang::LambdaExpr*> named;
+    std::unordered_map<const clang::DeclContext*, std::unordered_set<std::string>> local_names;
+    std::unordered_map<const clang::Decl*, std::string> shadowed;
+
     bool VisitLambdaExpr(clang::LambdaExpr* expr) {
         if (!expr || !isInMainSourceFile(session_, expr->getBeginLoc())) return true;
         const clang::CXXMethodDecl* call_operator = expr->getCallOperator();
@@ -307,6 +325,9 @@ StepResult<LambdaCaptureTable> resolveLambdaCaptures(
     collector.TraverseDecl(session.translation_unit);
 
     LambdaCaptureTable table;
+    // Give shadowing locals distinct names so lifted reference arguments
+    // cannot bind to a different declaration at a later call site.
+    table.local_names = std::move(collector.shadowed);
     for (const FunctionEntity& function : reachability.functions) {
         if (!isLambdaFunctionKind(function.kind)) continue;
         const clang::LambdaExpr* lambda_expr =
@@ -319,9 +340,50 @@ StepResult<LambdaCaptureTable> resolveLambdaCaptures(
                                       info.diagnostics.end());
             continue;
         }
+        for (auto& capture : info.value->captures) {
+            capture.source_name = table.localName(capture.captured_decl, capture.source_name);
+            if (capture.kind != LambdaCaptureKind::This)
+                capture.lowered_param_name = capture.source_name;
+            if (collector.named.count(lambda_expr) && capture.kind == LambdaCaptureKind::ByCopy) {
+                auto* var = llvm::dyn_cast_or_null<clang::VarDecl>(capture.captured_decl);
+                auto* record = var ? var->getType()->getAsCXXRecordDecl() : nullptr;
+                if (record && record->isLambda()) continue;
+                if (lambda_expr->isMutable()) {
+                    capture.type.is_mutable = true;
+                    capture.type.is_const = false;
+                }
+                capture.snapshot_name = "__rtlzz_capture_" +
+                    std::to_string(lambda_expr->getBeginLoc().getRawEncoding()) +
+                    "_" + capture.source_name;
+            }
+        }
         addLambdaInfo(table, std::move(*info.value));
     }
 
+    // Closure objects are erased. Forward their captured arguments through
+    // callers, including the original snapshots of by-copy captures.
+    std::unordered_map<const clang::CXXRecordDecl*, const LambdaInfo*> closures;
+    for (const auto& lambda : table.lambdas)
+        closures.emplace(lambda.lambda_expr->getLambdaClass(), &lambda);
+    for (auto& lambda : table.lambdas) {
+        std::unordered_set<std::string> names;
+        for (const auto& capture : lambda.captures) names.insert(capture.source_name);
+        for (std::size_t i = 0; i < lambda.captures.size(); ++i) {
+            auto* var = llvm::dyn_cast_or_null<clang::VarDecl>(lambda.captures[i].captured_decl);
+            if (!var) continue;
+            auto nested = closures.find(var->getType()->getAsCXXRecordDecl());
+            if (nested == closures.end()) continue;
+            for (auto arg : nested->second->captures) {
+                if (!arg.snapshot_name.empty()) {
+                    arg.source_name = arg.snapshot_name;
+                    arg.lowered_param_name = arg.snapshot_name;
+                    arg.snapshot_name.clear();
+                }
+                if (names.insert(arg.source_name).second)
+                    lambda.captures.push_back(std::move(arg));
+            }
+        }
+    }
     if (hasError(result.diagnostics)) return result;
     result.value = std::move(table);
     return result;
