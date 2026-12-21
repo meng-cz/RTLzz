@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -468,6 +469,7 @@ struct Context {
     SSASummary summary;
     std::vector<int> next_version;
     int generated_counter = 0;
+    std::unordered_map<S9ValueId, std::uint64_t> constants;
 };
 
 S9ValueId addValue(Context& ctx,
@@ -641,6 +643,82 @@ S9Operand castTo(Context& ctx,
     return valueOperand(ctx.output, target, false, loc);
 }
 
+// Track only proven bits of immutable SSA definitions. A live input, a phi,
+// an unsupported operator or a wide intermediate leaves the index dynamic.
+std::optional<std::uint64_t> rawBits(const Context& ctx, const S9Operand& x) {
+    if (x.type.width <= 0 || x.type.width > 64) return std::nullopt;
+    if (x.kind == S9OperandKind::Literal) {
+        if (x.literal.valid_width != x.type.width || x.literal.words.size() != 1)
+            return std::nullopt;
+        return x.literal.words.front() & highMask(x.type.width);
+    }
+    auto it = ctx.constants.find(x.value);
+    if (it == ctx.constants.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<std::uint64_t> knownBits(const Context& ctx, const S9Operand& x) {
+    if (x.signed_view) return std::nullopt;
+    return rawBits(ctx, x);
+}
+
+std::optional<std::uint64_t> constantResult(const Context& ctx, const S9Stmt& stmt) {
+    const auto type = valueAt(ctx.output, stmt.target).type;
+    const int width = type.width;
+    if (width <= 0 || width > 64) return std::nullopt;
+    if (stmt.kind == S9StmtKind::Assign) {
+        if (typeEq(stmt.value.type, type)) return knownBits(ctx, stmt.value);
+        return std::nullopt;
+    }
+    const auto& op = stmt.op;
+    const auto& args = op.operands;
+    if (stmt.kind != S9StmtKind::Op || op.result_width != width || args.empty() ||
+        type.kind != S8TypeKind::Int) return std::nullopt;
+    // S8 marks the operands of a C++ int multiply as signed, including
+    // unrolled loop counters. Signed and unsigned extension agree when
+    // both sign bits are clear. Keep the original op and its views intact.
+    if (op.kind == S9OpKind::Mul && args.size() == 2 &&
+        (args[0].signed_view || args[1].signed_view)) {
+        auto a = rawBits(ctx, args[0]);
+        auto b = rawBits(ctx, args[1]);
+        if (!a || !b || (*a >> (args[0].type.width - 1)) ||
+                        (*b >> (args[1].type.width - 1))) return std::nullopt;
+        return (*a * *b) & highMask(width);
+    }
+    auto a = knownBits(ctx, args[0]);
+    if (!a) return std::nullopt;
+    const auto mask = highMask(width);
+    if (args.size() == 1) {
+        const int src = args[0].type.width;
+        if ((op.kind == S9OpKind::AssignCast && src == width) ||
+            (op.kind == S9OpKind::ZExt && src <= width) ||
+            (op.kind == S9OpKind::Trunc && src >= width)) return *a & mask;
+        if (op.kind == S9OpKind::Slice && op.lo >= 0 && op.lo < src &&
+            op.hi == op.lo + width - 1 && op.hi < src) return (*a >> op.lo) & mask;
+    }
+    if (args.size() == 2) {
+        auto b = knownBits(ctx, args[1]);
+        if (!b) return std::nullopt;
+        switch (op.kind) {
+        case S9OpKind::Add: return (*a + *b) & mask;
+        case S9OpKind::Sub: return (*a - *b) & mask;
+        case S9OpKind::Mul: return (*a * *b) & mask;
+        default: break;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::size_t> staticElement(const Context& ctx, const S9Operand& index,
+                                         std::size_t count) {
+    auto bits = knownBits(ctx, index);
+    // Each old Eq uses a case literal truncated to the index width. Multiple
+    // elements can therefore match an undersized index. Keep those muxes.
+    if (!bits || *bits >= count || count - 1 > highMask(index.type.width))
+        return std::nullopt;
+    return static_cast<std::size_t>(*bits);
+}
+
 void rewriteLookupWrite(Context& ctx,
                         const S8Stmt& stmt,
                         Env& env,
@@ -667,6 +745,33 @@ void rewriteLookupWrite(Context& ctx,
     for (const auto& elem : stmt.lookup_elements) {
         old_elements.push_back(rewriteOperand(ctx, elem, env, out_block.id,
                                               "lookupwrite old element"));
+    }
+
+    // Keep the checks above even on the fast path. For nested writes the
+    // fallback values may be other symbols: those assignments must survive.
+    if (auto selected = staticElement(ctx, index, old_elements.size())) {
+        bool identity = true;
+        for (std::size_t i = 0; i < old_elements.size(); ++i) {
+            const auto id = stmt.lookup_write_targets[i];
+            const auto& old = old_elements[i];
+            if (old.kind != S9OperandKind::Value || old.signed_view ||
+                env.at(id) != old.value || isInputOnlyPort(*ctx.input, id)) {
+                identity = false;
+                break;
+            }
+        }
+        if (identity) {
+            const auto id = stmt.lookup_write_targets[*selected];
+            S9Stmt store;
+            store.kind = S9StmtKind::Assign;
+            store.debug_loc = stmt.debug_loc;
+            store.value = castTo(ctx, value, s8SymbolAt(*ctx.input, id).type, out_block.stmts,
+                                 stmt.debug_loc, out_block.id, "lookupwrite_value_cast");
+            store.target = defineBase(ctx, env, id, S9ValueKind::Statement,
+                                      stmt.debug_loc, out_block.id);
+            out_block.stmts.push_back(std::move(store));
+            return;
+        }
     }
 
     for (std::size_t i = 0; i < stmt.lookup_write_targets.size(); ++i) {
@@ -713,6 +818,7 @@ void rewriteStmt(Context& ctx,
         out.value = rewriteOperand(ctx, stmt.value, env, out_block.id);
         out.target = defineBase(ctx, env, stmt.target, S9ValueKind::Statement,
                                 stmt.debug_loc, out_block.id);
+        if (auto bits = constantResult(ctx, out)) ctx.constants.emplace(out.target, *bits);
         out_block.stmts.push_back(std::move(out));
         break;
     }
@@ -726,6 +832,7 @@ void rewriteStmt(Context& ctx,
         }
         out.target = defineBase(ctx, env, stmt.target, S9ValueKind::Statement,
                                 stmt.debug_loc, out_block.id);
+        if (auto bits = constantResult(ctx, out)) ctx.constants.emplace(out.target, *bits);
         out_block.stmts.push_back(std::move(out));
         break;
     }
@@ -736,6 +843,15 @@ void rewriteStmt(Context& ctx,
         out.lookup_index = rewriteOperand(ctx, stmt.lookup_index, env, out_block.id);
         for (const auto& elem : stmt.lookup_elements) {
             out.lookup_elements.push_back(rewriteOperand(ctx, elem, env, out_block.id));
+        }
+        if (auto selected = staticElement(ctx, out.lookup_index, out.lookup_elements.size())) {
+            const auto& elem = out.lookup_elements[*selected];
+            if (!elem.signed_view && typeEq(elem.type, s8SymbolAt(*ctx.input, stmt.target).type)) {
+                out.kind = S9StmtKind::Assign;
+                out.value = elem;
+                out.lookup_index = {};
+                out.lookup_elements = {};
+            }
         }
         out.target = defineBase(ctx, env, stmt.target, S9ValueKind::Statement,
                                 stmt.debug_loc, out_block.id);
