@@ -952,10 +952,16 @@ Value normalizeBinary(Context& ctx,
             (lhs.signed_view || rhs.signed_view)) {
             rejectSignedView("equality comparison", op.debug_loc);
         }
-        int width = std::max(lhs.type.width, rhs.type.width);
+        // A comparison has a single signedness in both RTL backends. Preserve
+        // the unsigned operand's high bit by giving it a zero sign bit before
+        // comparing it with a signed view. castTo extends each source separately.
+        const bool signed_cmp = lhs.signed_view || rhs.signed_view;
+        const int width = std::max(lhs.type.width + (signed_cmp && !lhs.signed_view),
+                                   rhs.type.width + (signed_cmp && !rhs.signed_view));
         S8Type cmp_type{S8TypeKind::Int, width};
         auto l = castTo(ctx, lhs, cmp_type, out, op.debug_loc).operand;
         auto r = castTo(ctx, rhs, cmp_type, out, op.debug_loc).operand;
+        l.signed_view = r.signed_view = signed_cmp;
         S8OpKind kind = S8OpKind::Eq;
         if (op.binary_op == S7BinaryOp::Ne) kind = S8OpKind::Ne;
         else if (op.binary_op == S7BinaryOp::Lt) kind = S8OpKind::Lt;

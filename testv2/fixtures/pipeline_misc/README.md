@@ -21,19 +21,20 @@ With the default cost model, the enriched case's longest-stage estimate is 36
 at N=1 and 8 at N=8; all nine computation stages at N=8 carry logic. These are
 relative scheduling costs, not physical timing measurements.
 
-`regression.sh` discovers these sources recursively and checks every internal
-register count N=1 through N=8 with the native backend. The continuous Verilator
-driver launches changing inputs on each external input-register edge and checks
-external output-register samples N+1 cycles later, ignoring filling and draining
-the final transactions. No CIRCT pipeline sweep is run.
+`bash regression.sh` checks this fixture at N=2. `bash regression.sh full`
+discovers all pipeline fixtures recursively and runs each with both native
+and CIRCT emitters at N=0 through N=8. At N=8 it sends 30,000 consecutive
+transactions. The Verilator driver launches one input per cycle and compares
+each result with C++ at N+1 external cycles. It skips the initial fill and
+drains the pipeline to check the last transaction.
 
-From `rtlzz/`, run one configuration with:
+From `rtlzz/`, reproduce the longest CIRCT run with
 
 ```bash
 python3 scripts/differential_rtl.py \
   testv2/fixtures/pipeline_misc/arithmetic_mux_lookup.logic.cpp \
-  --top hls_main --cases 100 --latency 3
+  --top hls_main --cases 30000 --edge-cases --latency 8 --circt
 ```
 
-`bash scripts/pipeline_regression.sh` additionally checks N=0, pipeline API tests,
-module-body simulation, and the main combinational fixtures at N=2.
+The [regression guide](../../../scripts/README.md) also describes the
+module-body, reset and valid simulations.

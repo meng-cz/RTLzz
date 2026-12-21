@@ -22,6 +22,10 @@ struct Options {
     std::string reset_name = "rstn";
     bool reset_active_low = true;
     std::map<std::string, std::vector<std::uint64_t>> input_reset_values;
+    std::map<std::string, int> port_stages;
+    // Search width-aware arithmetic decompositions before scheduling.
+    bool decomp = false;
+    rtlzz::PipelineDelayModel delay_model;
 };
 
 using Report = rtlzz::PipelineReport;

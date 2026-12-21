@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -96,7 +95,8 @@ void addDebugInfoLocs(DebugInfo& debug, const DebugInfo& source) {
     if (source.primary_locs.empty() && source.related_locs.empty() && !source.decl_loc) {
         addDebugLocs(debug, source.source_locs);
     }
-    for (const auto& message : messageStack(source)) addDebugMessage(debug, message);
+    for (const auto& message : source.messages) addDebugMessage(debug, message);
+    addDebugMessage(debug, source.reason);
 }
 
 void addDebugInfoAsRelated(DebugInfo& debug, const DebugInfo& source) {
@@ -106,7 +106,8 @@ void addDebugInfoAsRelated(DebugInfo& debug, const DebugInfo& source) {
     if (source.primary_locs.empty() && source.related_locs.empty() && !source.decl_loc) {
         for (const auto& loc : source.source_locs) addRelatedDebugLoc(debug, loc);
     }
-    for (const auto& message : messageStack(source)) addDebugMessage(debug, message);
+    for (const auto& message : source.messages) addDebugMessage(debug, message);
+    addDebugMessage(debug, source.reason);
 }
 
 void addDebugMessage(DebugInfo& debug, const std::string& message) {
@@ -148,14 +149,12 @@ void addOperandDebugLocs(DebugInfo& debug, const Program& program, const Operand
     }
     std::string base_name;
     if (splitVersionedName(signal->name, base_name)) {
-        for (const auto& candidate : program.signals) {
-            if (candidate.name != base_name) continue;
-            addDebugInfoAsRelated(debug, candidate.debug);
-            if (candidate.driver) {
-                addDebugInfoAsRelated(debug, candidate.driver->debug);
-                for (const auto& loc : candidate.driver->source_locs) addRelatedDebugLoc(debug, loc);
+        if (const auto* candidate = program.findByName(base_name)) {
+            addDebugInfoAsRelated(debug, candidate->debug);
+            if (candidate->driver) {
+                addDebugInfoAsRelated(debug, candidate->driver->debug);
+                for (const auto& loc : candidate->driver->source_locs) addRelatedDebugLoc(debug, loc);
             }
-            break;
         }
     }
 }
@@ -371,10 +370,6 @@ static const char* debugOriginText(DebugOrigin origin) {
 }
 
 } // namespace
-
-bool sameType(const ValueType& lhs, const ValueType& rhs) {
-    return lhs.width == rhs.width && lhs.array_dims == rhs.array_dims;
-}
 
 bool isCommutativeOp(OperationKind kind, OpCode op) {
     if (kind != OperationKind::Binary) return false;
@@ -1070,40 +1065,6 @@ static ValueFacts factsInferOperation(const Operation& op, const Program& progra
     return factsUnknown(width);
 }
 
-static std::vector<NodeId> factsTopologicalOrder(const Program& program) {
-    std::vector<std::vector<NodeId>> users(program.signals.size());
-    std::vector<std::size_t> indegree(program.signals.size(), 0);
-    for (const auto& signal : program.signals) {
-        if (signal.id >= program.signals.size()) throw std::runtime_error("BEIR facts analysis requires dense NodeId indices");
-        if (!signal.driver) continue;
-        for (const auto& operand : signal.driver->operands) {
-            if (operand.kind != OperandKind::Symbol) continue;
-            if (operand.node >= program.signals.size() || !program.findSignal(operand.node)) {
-                throw std::runtime_error("BEIR facts analysis found dependency on unknown node");
-            }
-            users[operand.node].push_back(signal.id);
-            ++indegree[signal.id];
-        }
-    }
-    std::queue<NodeId> ready;
-    for (const auto& signal : program.signals) {
-        if (indegree[signal.id] == 0) ready.push(signal.id);
-    }
-    std::vector<NodeId> order;
-    while (!ready.empty()) {
-        NodeId id = ready.front();
-        ready.pop();
-        order.push_back(id);
-        for (NodeId user : users[id]) {
-            if (--indegree[user] == 0) ready.push(user);
-        }
-    }
-    if (order.size() != program.signals.size()) {
-        throw std::runtime_error("BEIR facts analysis requires an acyclic signal dependency graph");
-    }
-    return order;
-}
-
 } // namespace
 
 bool TypeSignature::operator==(const TypeSignature& other) const {
@@ -1195,10 +1156,6 @@ MutableProgram::MutableProgram(Program program) : program_(std::move(program)) {
     rebuildObservableIds();
 }
 
-Program& MutableProgram::program() {
-    return program_;
-}
-
 const Program& MutableProgram::program() const {
     return program_;
 }
@@ -1208,11 +1165,108 @@ Program MutableProgram::finish() {
 }
 
 bool MutableProgram::isObservable(const Signal& signal) const {
-    return observable_ids_.count(signal.id) != 0;
+    return signal.id < observable_ids_.size() && observable_ids_[signal.id];
 }
 
-void MutableProgram::markValueFactsDirty() {
-    value_facts_dirty_ = true;
+void MutableProgram::invalidate() {
+    order_dirty_ = value_facts_dirty_ = true;
+    users_.reset();
+}
+
+void MutableProgram::indexOperands(const Signal& signal) {
+    if (!signal.driver) return;
+    const auto& args = signal.driver->operands;
+    for (std::size_t i = 0; i < args.size(); ++i)
+        if (args[i].kind == OperandKind::Symbol)
+            users_->at(args[i].node).push_back({signal.id, i});
+}
+
+const std::vector<MutableProgram::Use>& MutableProgram::uses(NodeId id) {
+    if (!users_) {
+        users_.emplace(program_.signals.size());
+        for (const auto& signal : program_.signals) indexOperands(signal);
+    }
+    return users_->at(id);
+}
+
+const std::vector<NodeId>& MutableProgram::topologicalOrder() {
+    if (!order_dirty_) return order_;
+    // Flat fan-out lists avoid an allocation per signal. Keep the original
+    // FIFO and operand order, including duplicate edges such as x + x.
+    const auto n = program_.signals.size();
+    std::vector<std::size_t> offsets(n + 1), degree(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& signal = program_.signals[i];
+        if (signal.id != i) throw std::runtime_error("BEIR requires dense NodeId indices");
+        if (!signal.driver) continue;
+        for (const auto& operand : signal.driver->operands) {
+            if (operand.kind != OperandKind::Symbol) continue;
+            if (operand.node >= n) throw std::runtime_error("BEIR dependency on unknown node");
+            ++offsets[operand.node + 1];
+            ++degree[i];
+        }
+    }
+    for (std::size_t i = 1; i <= n; ++i) offsets[i] += offsets[i - 1];
+    std::vector<NodeId> users(offsets.back());
+    auto cursor = offsets;
+    order_.clear();
+    order_.reserve(n);
+    for (const auto& signal : program_.signals) {
+        if (!degree[signal.id]) order_.push_back(signal.id);
+        if (!signal.driver) continue;
+        for (const auto& operand : signal.driver->operands)
+            if (operand.kind == OperandKind::Symbol)
+                users[cursor[operand.node]++] = signal.id;
+    }
+    for (std::size_t i = 0; i < order_.size(); ++i) {
+        const auto id = order_[i];
+        for (auto j = offsets[id]; j < offsets[id + 1]; ++j)
+            if (--degree[users[j]] == 0) order_.push_back(users[j]);
+    }
+    if (order_.size() != n) throw std::runtime_error("BEIR requires an acyclic signal dependency graph");
+    order_dirty_ = false;
+    return order_;
+}
+
+MutableProgram::NodeMask MutableProgram::liveNodes() const {
+    NodeMask live(program_.signals.size());
+    std::vector<NodeId> work;
+    auto push = [&](NodeId id) {
+        if (id >= live.size()) throw std::runtime_error("BEIR dependency on unknown node");
+        if (live[id]) return;
+        live[id] = 1;
+        work.push_back(id);
+    };
+    for (const auto& signal : program_.signals)
+        if (isObservable(signal)) push(signal.id);
+    while (!work.empty()) {
+        const auto& signal = program_.signal(work.back());
+        work.pop_back();
+        if (!signal.driver) continue;
+        for (const auto& operand : signal.driver->operands)
+            if (operand.kind == OperandKind::Symbol) push(operand.node);
+    }
+    return live;
+}
+
+std::vector<unsigned> MutableProgram::useCounts(const NodeMask* live) const {
+    std::vector<unsigned> counts(program_.signals.size());
+    for (const auto& signal : program_.signals) {
+        if (live && !live->at(signal.id)) continue;
+        if (isObservable(signal)) ++counts[signal.id];
+        if (!signal.driver) continue;
+        for (const auto& operand : signal.driver->operands)
+            if (operand.kind == OperandKind::Symbol) ++counts.at(operand.node);
+    }
+    return counts;
+}
+
+bool MutableProgram::removeDeadNodes() {
+    auto live = liveNodes();
+    const auto count = std::count(live.begin(), live.end(), 1);
+    if (static_cast<std::size_t>(count) == live.size()) return false;
+    compact(live, count);
+    return true;
 }
 
 void MutableProgram::ensureValueFacts() {
@@ -1225,7 +1279,7 @@ void MutableProgram::analyzeValueFacts() {
     for (auto& signal : program_.signals) signal.value = ValueFacts{};
 
     std::vector<bool> resolved(program_.signals.size(), false);
-    for (NodeId id : factsTopologicalOrder(program_)) {
+    for (NodeId id : topologicalOrder()) {
         Signal& signal = program_.signal(id);
         if (signal.driver) {
             for (const auto& operand : signal.driver->operands) {
@@ -1249,17 +1303,10 @@ void MutableProgram::analyzeValueFacts() {
 }
 
 void MutableProgram::rebuildObservableIds() {
-    observable_ids_.clear();
+    observable_ids_.assign(program_.signals.size(), 0);
+    std::unordered_set<std::string> outputs(program_.outputs.begin(), program_.outputs.end());
     for (const auto& signal : program_.signals) {
-        if (!signal.port_name.empty()) observable_ids_.insert(signal.id);
-    }
-    for (const auto& output : program_.outputs) {
-        for (const auto& signal : program_.signals) {
-            if (signal.name == output) {
-                observable_ids_.insert(signal.id);
-                break;
-            }
-        }
+        if (outputs.erase(signal.name) || !signal.port_name.empty()) observable_ids_.at(signal.id) = 1;
     }
 }
 
@@ -1333,48 +1380,247 @@ OperationSignature MutableProgram::operationSignature(const Operation& op) {
     return sig;
 }
 
-Operand MutableProgram::resolveOperand(Operand operand, const std::unordered_map<NodeId, Operand>& aliases) const {
-    std::unordered_set<NodeId> seen;
-    bool use_signed_view = operand.signed_view;
-    while (operand.kind == OperandKind::Symbol) {
-        auto it = aliases.find(operand.node);
-        if (it == aliases.end()) break;
-        if (!seen.insert(operand.node).second) break;
-        use_signed_view = use_signed_view || operand.signed_view;
-        operand = it->second;
+const Signal* Program::findByName(const std::string& name) const {
+    while (indexed_signals < signals.size()) {
+        const auto& s = signals[indexed_signals++];
+        signal_names.emplace(s.name, s.id);
     }
-    if (use_signed_view) {
-        operand.signed_view = true;
-        if (operand.kind == OperandKind::Literal) operand.constant.signed_view = true;
+    auto found = signal_names.find(name);
+    return found == signal_names.end() ? nullptr : findSignal(found->second);
+}
+
+void resetOperationShape(Operation& op) {
+    op.op = OpCode::None;
+    op.operands.clear();
+    op.signed_truncation = false;
+    op.to_width = op.times = 0;
+    op.hi = op.lo = op.bit = -1;
+}
+
+void setAssign(Operation& op, Operand value, const ValueType& type, const std::string& reason) {
+    op.type = type;
+    resetOperationShape(op);
+    op.kind = OperationKind::Assign;
+    op.operands.push_back(std::move(value));
+    op.debug.reason = reason;
+}
+
+void refreshOperationDebug(Operation& op, const Program& program, const std::string& reason) {
+    auto& debug = op.debug;
+    debug.origin = DebugOrigin::Generated;
+    if (!debug.hasSourceLoc()) addDebugLocs(debug, op.source_locs);
+    addDebugMessage(debug, reason);
+    debug.reason = reason;
+    debug.derived_nodes.clear();
+    debug.derived_names.clear();
+    // Keep this linear for large tables and flattened muxes.
+    for (const auto& operand : op.operands) {
+        if (operand.kind == OperandKind::Symbol && operand.node != kInvalidNodeId)
+            debug.derived_nodes.push_back(operand.node);
+        else if (!operand.text.empty())
+            debug.derived_names.push_back(operand.text);
+    }
+    addOperandDebugLocs(debug, program, op.operands);
+    op.source_locs = debug.source_locs;
+}
+
+Operand MutableProgram::symbolOperand(const Signal& signal) {
+    Operand operand;
+    operand.kind = OperandKind::Symbol;
+    operand.node = signal.id;
+    operand.text = signal.name;
+    operand.type = signal.type;
+    return operand;
+}
+
+Operand Program::appendTemp(ValueType type, Operation driver, const std::string& reason) {
+    Signal temp;
+    temp.id = signals.size();
+    if (!next_temp_name) next_temp_name = signals.size();
+    do {
+        temp.name = "__beopt_width_" + std::to_string(next_temp_name++);
+    } while (findByName(temp.name));
+    temp.type = std::move(type);
+    driver.type = temp.type;
+    refreshOperationDebug(driver, *this, reason);
+    temp.debug = driver.debug;
+    temp.driver = std::move(driver);
+    signals.push_back(std::move(temp));
+    return MutableProgram::symbolOperand(signals.back());
+}
+
+Operand MutableProgram::appendTemp(ValueType type, Operation driver, const std::string& reason) {
+    auto operand = program_.appendTemp(std::move(type), std::move(driver), reason);
+    order_dirty_ = value_facts_dirty_ = true;
+    if (users_) {
+        users_->emplace_back();
+        indexOperands(program_.signals.back());
     }
     return operand;
 }
 
-bool MutableProgram::replaceAliases(const std::unordered_map<NodeId, Operand>& aliases) {
+void MutableProgram::driverChanged(NodeId id, const Operation* previous) {
+    auto& signal = program_.signal(id);
+    auto& driver = *signal.driver;
+    if (!sameType(driver.type, signal.type)) {
+        if (isObservable(signal)) throw std::runtime_error("BEIR rewrite changed a port type");
+        signal.type = driver.type;
+    }
+    refreshOperationDebug(driver, program_, driver.debug.reason);
+    signal.debug = driver.debug;
+    // In-place edits and batch rewrites drop the index. A sequence of
+    // replacements (predicate sinking) only touches the affected use lists.
+    if (!users_ || !previous) {
+        invalidate();
+        return;
+    }
+    order_dirty_ = value_facts_dirty_ = true;
+    for (const auto& arg : previous->operands) {
+        if (arg.kind != OperandKind::Symbol) continue;
+        auto& edges = users_->at(arg.node);
+        edges.erase(std::remove_if(edges.begin(), edges.end(),
+                    [id](const Use& use) { return use.consumer == id; }), edges.end());
+    }
+    indexOperands(signal);
+}
+
+void MutableProgram::replaceDriver(NodeId id, Operation driver, const std::string& reason) {
+    auto& signal = program_.signal(id);
+    if (driver.debug.hasSourceLoc()) addDebugInfoLocs(driver.debug, signal.debug);
+    else driver.debug = std::move(signal.debug);
+    driver.debug.reason = reason;
+    if (signal.driver) {
+        std::swap(*signal.driver, driver);
+        driverChanged(id, &driver);
+    } else {
+        signal.driver = std::move(driver);
+        driverChanged(id);
+    }
+}
+
+bool MutableProgram::mergeDuplicates(const std::vector<std::pair<NodeId, NodeId>>& duplicates) {
+    if (duplicates.empty()) return false;
+    Aliases aliases;
+    aliases.reserve(duplicates.size());
+    std::unordered_set<NodeId> touched;
+    for (auto [representative, duplicate] : duplicates) {
+        auto& target = program_.signal(representative);
+        const auto& source = program_.signal(duplicate);
+        auto& debug = target.driver->debug;
+        addDebugMessage(debug, "merged common subexpression from '" + source.name + "'");
+        auto operand = symbolOperand(source);
+        addDebugDerivedOperand(debug, operand);
+        addOperandDebugLocs(debug, program_, operand);
+        operand.kind = OperandKind::Port;
+        addDebugDerivedOperand(debug, operand);
+        aliases.emplace(duplicate, symbolOperand(target));
+        touched.insert(representative);
+    }
+    // Copy the accumulated debug history once per representative.
+    for (NodeId id : touched) {
+        auto& target = program_.signal(id);
+        target.driver->source_locs = target.driver->debug.source_locs;
+        target.debug = target.driver->debug;
+    }
+    return replaceAliases(std::move(aliases));
+}
+
+void Program::captureSources() {
+    if (sources) return;
+    auto nodes = std::make_shared<std::vector<SourceNode>>(signals.size());
+    for (auto& signal : signals) {
+        signal.source_id = signal.id;
+        auto& node = nodes->at(signal.id);
+        auto collect = [&](const DebugInfo& debug) {
+            auto add = [&](const DebugLoc& loc) {
+                for (auto* frame = &loc; frame; frame = frame->inlined_at.get())
+                    addUniqueLoc(node.locations, *frame, SIZE_MAX);
+            };
+            for (const auto& loc : debug.primary_locs) add(loc);
+            if (debug.decl_loc) add(*debug.decl_loc);
+        };
+        collect(signal.debug);
+        if (!signal.driver) continue;
+        collect(signal.driver->debug);
+        for (const auto& operand : signal.driver->operands)
+            if (operand.kind == OperandKind::Symbol && operand.node < signals.size())
+                node.inputs.push_back(operand.node);
+    }
+    // Some aggregate tables are synthesized from scalar array ports with
+    // no statement of their own. Preserve the original array declarations.
+    for (const auto& signal : signals) {
+        auto& node = nodes->at(signal.id);
+        if (!node.locations.empty() || !signal.driver ||
+            signal.driver->kind != OperationKind::Aggregate) continue;
+        for (auto input : node.inputs) {
+            const auto& decl = this->signal(input).debug.decl_loc;
+            if (decl) addUniqueLoc(node.locations, *decl, SIZE_MAX);
+        }
+    }
+    sources = std::move(nodes);
+}
+
+bool MutableProgram::replaceAliases(Aliases aliases) {
+    // Record immediate aliases before path compression. This keeps
+    // intermediate assignments and all CSE definitions even after DCE.
+    if (program_.sources) {
+        for (const auto& signal : program_.signals) {
+            auto it = aliases.find(signal.id);
+            if (it == aliases.end() || it->second.kind != OperandKind::Symbol ||
+                signal.source_id == kInvalidNodeId) continue;
+            auto& target = program_.signal(it->second.node);
+            if (target.source_id == kInvalidNodeId) target.source_id = signal.source_id;
+            if (target.source_id != signal.source_id)
+                program_.merged_sources[target.source_id].push_back(signal.source_id);
+        }
+    }
+    // Compress chains once, keeping the signed view of each suffix separate.
+    // A compressed edge always points outside the alias map.
+    auto inheritView = [](Operand& operand, bool sign) {
+        if (!sign) return;
+        operand.signed_view = true;
+        if (operand.kind == OperandKind::Literal) operand.constant.signed_view = true;
+    };
+    std::vector<Operand*> path;
+    for (auto& entry : aliases) {
+        auto* target = &entry.second;
+        while (target->kind == OperandKind::Symbol) {
+            auto next = aliases.find(target->node);
+            if (next == aliases.end()) break;
+            if (path.size() >= aliases.size()) throw std::runtime_error("cyclic BEIR aliases");
+            path.push_back(target);
+            target = &next->second;
+        }
+        while (!path.empty()) {
+            auto* edge = path.back();
+            path.pop_back();
+            const bool sign = edge->signed_view;
+            *edge = *target;
+            inheritView(*edge, sign);
+            target = edge;
+        }
+    }
     bool changed = false;
     for (auto& signal : program_.signals) {
         if (!signal.driver) continue;
         bool signal_changed = false;
         for (auto& operand : signal.driver->operands) {
-            Operand resolved = resolveOperand(operand, aliases);
-            if (!(operandSignature(resolved) == operandSignature(operand))) {
-                Operand before = operand;
-                addOperandReplacementDebug(signal.driver->debug,
-                                           program_,
-                                           before,
-                                           resolved,
-                                           "replaced aliased BEIR operand");
-                operand = std::move(resolved);
-                signal_changed = true;
-                changed = true;
-            }
+            if (operand.kind != OperandKind::Symbol) continue;
+            const auto it = aliases.find(operand.node);
+            if (it == aliases.end()) continue;
+            Operand resolved = it->second;
+            inheritView(resolved, operand.signed_view);
+            addOperandReplacementDebug(signal.driver->debug, program_, operand, resolved,
+                                       "replaced aliased BEIR operand");
+            operand = std::move(resolved);
+            signal_changed = changed = true;
         }
         if (signal_changed) {
             signal.driver->source_locs = signal.driver->debug.source_locs;
             signal.debug = signal.driver->debug;
         }
     }
-    if (changed) markValueFactsDirty();
+    if (changed) invalidate();
     return changed;
 }
 
@@ -1394,15 +1640,15 @@ void MutableProgram::remapOperand(Operand& operand, const std::vector<NodeId>& r
     }
 }
 
-void MutableProgram::compact(const std::unordered_set<NodeId>& live) {
+void MutableProgram::compact(const NodeMask& live, std::size_t count) {
     std::vector<NodeId> remap(program_.signals.size(), kInvalidNodeId);
     std::vector<Signal> compacted;
-    compacted.reserve(live.size());
-    for (const auto& signal : program_.signals) {
-        if (!live.count(signal.id)) continue;
+    compacted.reserve(count);
+    for (auto& signal : program_.signals) {
+        if (!live[signal.id]) continue;
         NodeId new_id = static_cast<NodeId>(compacted.size());
         remap[signal.id] = new_id;
-        compacted.push_back(signal);
+        compacted.push_back(std::move(signal));
         compacted.back().id = new_id;
     }
 
@@ -1424,10 +1670,10 @@ void MutableProgram::compact(const std::unordered_set<NodeId>& live) {
         for (auto& operand : signal.driver->operands) remapOperand(operand, remap);
     }
     program_.signals = std::move(compacted);
-    program_.temp_names_initialized = false;
-    program_.temp_names.clear();
+    program_.indexed_signals = 0;
+    program_.signal_names.clear();
     program_.next_temp_name = 0;
-    markValueFactsDirty();
+    invalidate();
     rebuildObservableIds();
 }
 

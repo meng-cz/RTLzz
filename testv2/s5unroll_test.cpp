@@ -285,9 +285,10 @@ static void innerBoundUsesOuterIteration() {
     auto run = runS5(top);
     CHECK(run.result.summaries.size() == 4);
     CHECK(run.result.summaries.front().iterations == 3);
-    CHECK(run.result.summaries[1].iterations == 2);
+    // Cloned loops are siblings and follow the surrounding iterations in source order.
+    CHECK(run.result.summaries[1].iterations == 0);
     CHECK(run.result.summaries[2].iterations == 1);
-    CHECK(run.result.summaries[3].iterations == 0);
+    CHECK(run.result.summaries[3].iterations == 2);
     verifyNoLoopMetadata(run.result.program.value());
     CHECK(countSubstring(run.debug, "assign out = ") == 3);
     expectContains(run.debug, "Add(1, 0)");
@@ -315,6 +316,28 @@ static void clonedInnerLoopKeepsDynamicBreakAndContinue() {
     CHECK(countSubstring(run.debug, "assign out = ") == 3);
     expectContains(run.debug, "term branch stop ?");
     expectContains(run.debug, "term branch skip ?");
+}
+
+static void zeroTripParentDropsOnlyItsDependentChild() {
+    auto top = baseTop();
+    auto inner = forStmt("j", 0, 0, {
+        assign(make_var("out", uint32Type()), make_var("j", uint32Type())),
+    });
+    inner->for_cond = make_binary("<", make_var("j", uint32Type()),
+                                  make_var("i", uint32Type()), boolType());
+    top.body.push_back(forStmt("i", 0, 0, {inner}));
+    top.body.push_back(forStmt("k", 2, 4, {
+        assign(make_var("out", uint32Type()), make_var("k", uint32Type())),
+    }));
+
+    auto run = runS5(top);
+    verifyNoLoopMetadata(run.result.program.value());
+    CHECK(run.result.summaries.size() == 2);
+    CHECK(run.result.summaries[0].iterations == 0);
+    CHECK(run.result.summaries[1].iterations == 2);
+    CHECK(countSubstring(run.debug, "assign out = ") == 2);
+    expectContains(run.debug, "assign out = 2");
+    expectContains(run.debug, "assign out = 3");
 }
 
 static void loopDerivedVariableChainPropagatesAcrossBlocks() {
@@ -457,6 +480,7 @@ int main() {
     nestedLoopsAreUnrolledInsideOut();
     innerBoundUsesOuterIteration();
     clonedInnerLoopKeepsDynamicBreakAndContinue();
+    zeroTripParentDropsOnlyItsDependentChild();
     loopDerivedVariableChainPropagatesAcrossBlocks();
     nestedDynamicContinueAndBreakAreMasked();
     breakInLoopBodyKeepsExitPathAndRemovesBackedge();

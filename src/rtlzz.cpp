@@ -109,6 +109,9 @@ std::vector<RtlSignalDebugInfo> convertDebugSignals(
         converted.decl_loc = convertLoc(signal.decl_loc);
         converted.primary_locs = convertLocs(signal.primary_locs);
         converted.related_locs = convertLocs(signal.related_locs);
+        converted.origin_locs = convertLocs(signal.origin_locs);
+        converted.rtl_port_name = signal.rtl_port_name;
+        converted.rtl_aliases = signal.rtl_aliases;
         converted.messages = signal.messages;
         for (const auto& node : signal.derived_nodes) {
             converted.derived_signals.push_back(
@@ -136,6 +139,9 @@ CompileResult compileSource(const CompileOptions& options, OutputKind output_kin
     config.unroll_limit = options.unroll_limit;
     config.pipeline.emplace();
     config.pipeline->register_stages = options.register_stages;
+    config.pipeline->decomp = options.decomp;
+    config.pipeline->delay_model = options.delay_model;
+    config.pipeline->port_stages = options.port_stages;
     config.pipeline->clock_name = options.clock_name;
     config.pipeline->input_valid_name = options.input_valid_name;
     config.pipeline->output_valid_name = options.output_valid_name;
@@ -160,6 +166,9 @@ CompileResult compileSource(const CompileOptions& options, OutputKind output_kin
         break;
     case RtlDebugMode::Text:
         config.rtl_debug_output = pred::pipelinev2::RtlDebugOutputKind::Text;
+        break;
+    case RtlDebugMode::TextAndStructured:
+        config.rtl_debug_output = pred::pipelinev2::RtlDebugOutputKind::TextAndStructured;
         break;
     }
     if (output_kind == OutputKind::Beir) {

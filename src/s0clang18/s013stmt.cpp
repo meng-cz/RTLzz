@@ -220,11 +220,27 @@ StmtBuildResult buildDeclStmtImpl(const StmtBuildContext& context,
             continue;
         }
         if (var->hasInit() && isLambdaInitializer(var->getInit())) {
+            if (!context.expr_context.lambdas) continue;
+            for (const auto& lambda : context.expr_context.lambdas->lambdas) {
+                if (lambda.lambda_expr != ignoreTransparentExpr(var->getInit())) continue;
+                for (const auto& capture : lambda.captures) {
+                    if (capture.snapshot_name.empty()) continue;
+                    auto copy = makeStmt(pred::v2::StmtKind::Decl, context, decl_stmt);
+                    copy->decl_name = capture.snapshot_name;
+                    copy->decl_type = capture.type;
+                    copy->decl_init = pred::v2::make_var(capture.source_name, capture.type);
+                    copy->decl_init.value()->debug_loc = capture.loc;
+                    result.stmts.push_back(std::move(copy));
+                }
+                break; // All specializations share the same closure.
+            }
             continue;
         }
 
         auto stmt = makeStmt(pred::v2::StmtKind::Decl, context, decl_stmt);
-        stmt->decl_name = var->getNameAsString();
+        stmt->decl_name = context.expr_context.lambdas
+            ? context.expr_context.lambdas->localName(var, var->getNameAsString())
+            : var->getNameAsString();
         DebugLoc loc = context.expr_context.session
             ? debugLocForRange(*context.expr_context.session,
                                var->getSourceRange(),
@@ -276,11 +292,6 @@ std::string assignmentOpcode(const clang::BinaryOperator* binary) {
     }
 }
 
-std::string compoundBaseOpcode(std::string op) {
-    if (!op.empty() && op.back() == '=') op.pop_back();
-    return op;
-}
-
 StmtBuildResult buildAssignmentStmt(const StmtBuildContext& context,
                                     const clang::Expr* source,
                                     const clang::Expr* lhs_expr,
@@ -297,12 +308,12 @@ StmtBuildResult buildAssignmentStmt(const StmtBuildContext& context,
     if (op == "=") {
         stmt->assign_value = std::move(rhs.expr);
     } else {
-        auto lhs_value = buildExprRequired(context, lhs_expr);
-        appendDiagnostics(result, lhs_value.diagnostics);
-        stmt->assign_value = pred::v2::make_binary(
-            compoundBaseOpcode(op), std::move(lhs_value.expr), std::move(rhs.expr),
-            stmt->assign_target ? stmt->assign_target->type : pred::v2::TypeInfo{});
-        if (stmt->assign_value) stmt->assign_value->debug_loc = stmt->debug_loc;
+        // Preserve the single lvalue evaluation required by compound assignment.
+        auto type = stmt->assign_target ? stmt->assign_target->type : pred::v2::TypeInfo{};
+        stmt->kind = pred::v2::StmtKind::ExprStmt;
+        stmt->expr_stmt = pred::v2::make_binary(
+            op, std::move(stmt->assign_target), std::move(rhs.expr), type);
+        stmt->expr_stmt->debug_loc = stmt->debug_loc;
     }
 
     result.stmts.push_back(std::move(stmt));

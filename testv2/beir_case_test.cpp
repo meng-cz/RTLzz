@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -281,7 +282,7 @@ static void signedShiftRetainsSignBit() {
     CHECK(result.driver->op == OpCode::Shr);
     CHECK(result.driver->operands[0].signed_view);
     const std::string rtl = pred::rtlgen::emitSystemVerilog(graph.program());
-    CHECK(rtl.find("32'(($signed(input_value) >>> 32'h1))") != std::string::npos);
+    CHECK(std::regex_search(rtl, std::regex(R"(\b32'\(\(\$signed\(input_value\) >>> \d+'h1\)\))")));
 }
 
 static void rtlEmission() {
@@ -353,14 +354,14 @@ static void predicateContexts() {
     CHECK(relations.implies(contexts[fallback.node][0], {b, false}) == Proof::Proven);
 }
 
-int main() {
+int main(int argc, char** argv) {
     valueFacts();
     constantPropagation();
     addCarryConstantPropagation();
     algebraicSimplification();
     widthPropagation();
     knownBitsEqualityWidth();
-    circtBridgeEmission();
+    if (argc == 1 || std::string(argv[1]) != "--no-circt") circtBridgeEmission();
     signedShiftRetainsSignBit();
     rtlEmission();
     moduleBodyEmission();

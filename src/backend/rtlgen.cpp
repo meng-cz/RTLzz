@@ -5,6 +5,8 @@
 #include <cctype>
 #include <cstdint>
 #include <iomanip>
+#include <set>
+#include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -161,6 +163,70 @@ static void emitLocList(std::ostream& os, const std::vector<DebugLoc>& locs) {
     if (!any) os << "<none>";
 }
 
+// Follow the pre-optimization graph only through eliminated definitions.
+// Live inputs form a boundary: a query must not expand the entire fan-in.
+// New optimizer temporaries without an S11 identity belong to their first
+// surviving consumers (possibly several, for a shared Boolean DAG).
+class SourceResolver {
+    const beir::Program& program;
+    std::vector<bool> live;
+    std::vector<NodeId> visited, temp_visited;
+    std::unordered_map<NodeId, std::vector<NodeId>> users;
+public:
+    explicit SourceResolver(const beir::Program& p) : program(p) {
+        if (!p.sources) return;
+        live.resize(p.sources->size());
+        visited.resize(live.size(), beir::kInvalidNodeId);
+        temp_visited.resize(p.signals.size(), beir::kInvalidNodeId);
+        for (const auto& s : p.signals) {
+            if (s.source_id != beir::kInvalidNodeId) live.at(s.source_id) = true;
+            if (!s.driver) continue;
+            for (const auto& operand : s.driver->operands)
+                if (operand.kind == beir::OperandKind::Symbol &&
+                    p.signal(operand.node).source_id == beir::kInvalidNodeId)
+                    users[operand.node].push_back(s.id);
+        }
+    }
+
+    std::vector<DebugLoc> resolve(const beir::Signal& signal) {
+        if (!program.sources) return {};
+        std::vector<NodeId> temps{signal.id}, pending;
+        while (!temps.empty()) {
+            const auto id = temps.back();
+            temps.pop_back();
+            if (temp_visited[id] == signal.id) continue;
+            temp_visited[id] = signal.id;
+            const auto source = program.signal(id).source_id;
+            if (source != beir::kInvalidNodeId) pending.push_back(source);
+            else if (auto it = users.find(id); it != users.end())
+                temps.insert(temps.end(), it->second.begin(), it->second.end());
+        }
+        std::vector<DebugLoc> result;
+        std::set<std::tuple<std::string, int, int, int, int>> seen;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (visited[id] == signal.id) continue;
+            visited[id] = signal.id;
+            const auto& node = program.sources->at(id);
+            for (const auto& loc : node.locations)
+                if (seen.emplace(loc.file, loc.line, loc.column, loc.end_line, loc.end_column).second)
+                    result.push_back(loc);
+            // An output port is a synthetic final assignment. Include the
+            // original driver even when it survived as the CSE representative,
+            // but keep other ports' equivalent drivers on that shared net.
+            const bool binding = !signal.port_name.empty() && id == signal.source_id;
+            for (auto input : node.inputs)
+                if (binding || !live[input]) pending.push_back(input);
+            if (!signal.port_name.empty() && id != signal.source_id) continue;
+            auto it = program.merged_sources.find(id);
+            if (it != program.merged_sources.end())
+                pending.insert(pending.end(), it->second.begin(), it->second.end());
+        }
+        return result;
+    }
+};
+
 class Emitter {
 public:
     explicit Emitter(const beir::Program& program, const pipeline::Program* pipeline = nullptr)
@@ -233,26 +299,18 @@ public:
         return os.str();
     }
 
-    std::string emitDebugReport() {
+    std::string formatDebugReport(const std::vector<RtlDebugSignal>& signals) {
         std::ostringstream os;
         os << "rtlzz rtl debug report\n";
         os << "function " << program_.function_name << "\n";
         os << "signals\n";
-        for (const auto& entry : collectDebugSignals("")) emitDebugSignal(os, entry);
-        return os.str();
-    }
-
-    std::string emitDebugReport(const std::string& rtl_text) {
-        std::ostringstream os;
-        os << "rtlzz rtl debug report\n";
-        os << "function " << program_.function_name << "\n";
-        os << "signals\n";
-        for (const auto& entry : collectDebugSignals(rtl_text)) emitDebugSignal(os, entry);
+        for (const auto& entry : signals) emitDebugSignal(os, entry);
         return os.str();
     }
 
     std::vector<RtlDebugSignal> collectDebugSignals(const std::string& rtl_text) {
-        std::vector<std::string> lines = splitLines(rtl_text);
+        const auto lines = signalLines(rtl_text);
+        SourceResolver resolver(program_);
         std::vector<RtlDebugSignal> out;
         out.reserve(program_.signals.size());
         for (const auto& signal : program_.signals) {
@@ -260,7 +318,9 @@ public:
             RtlDebugSignal entry;
             entry.id = signal.id;
             entry.signal_name = sanitizeIdentifier(signal.name);
-            entry.rtl_line = findSignalLine(lines, entry.signal_name);
+            if (auto it = lines.find(entry.signal_name); it != lines.end()) entry.rtl_line = it->second;
+            entry.origin_locs = resolver.resolve(signal);
+            if (!signal.port_name.empty()) entry.rtl_port_name = sanitizeIdentifier(signal.port_name);
             entry.port_name = signal.port_name;
             entry.port_element_index = signal.port_element_index;
             entry.type = signal.type;
@@ -457,48 +517,29 @@ private:
            << ";" << debugComment(op.debug) << "\n";
     }
 
-    std::vector<std::string> splitLines(const std::string& text) const {
-        std::vector<std::string> lines;
-        std::size_t begin = 0;
-        while (begin < text.size()) {
-            std::size_t end = text.find('\n', begin);
-            if (end == std::string::npos) {
-                lines.push_back(text.substr(begin));
-                break;
-            }
-            lines.push_back(text.substr(begin, end - begin));
-            begin = end + 1;
+    // Index tokens once, excluding diagnostic comments (which can themselves
+    // contain signal names and absolute paths).
+    static std::unordered_map<std::string, int> signalLines(const std::string& text) {
+        std::unordered_map<std::string, int> lines;
+        auto ident = [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '$'; };
+        int line = 1;
+        for (std::size_t i = 0; i < text.size();) {
+            if (text.compare(i, 2, "//") == 0) {
+                i = text.find('\n', i);
+            } else if (ident(text[i])) {
+                const auto start = i++;
+                while (i < text.size() && ident(text[i])) ++i;
+                lines.try_emplace(text.substr(start, i - start), line);
+            } else if (text[i++] == '\n') ++line;
         }
         return lines;
-    }
-
-    bool tokenAt(const std::string& line, const std::string& token, std::size_t pos) const {
-        auto is_ident = [](char ch) {
-            unsigned char c = static_cast<unsigned char>(ch);
-            return std::isalnum(c) || ch == '_';
-        };
-        if (pos > 0 && is_ident(line[pos - 1])) return false;
-        std::size_t end = pos + token.size();
-        if (end < line.size() && is_ident(line[end])) return false;
-        return true;
-    }
-
-    int findSignalLine(const std::vector<std::string>& lines, const std::string& name) const {
-        if (lines.empty() || name.empty()) return 0;
-        for (std::size_t i = 0; i < lines.size(); ++i) {
-            std::size_t pos = lines[i].find(name);
-            while (pos != std::string::npos) {
-                if (tokenAt(lines[i], name, pos)) return static_cast<int>(i + 1);
-                pos = lines[i].find(name, pos + name.size());
-            }
-        }
-        return 0;
     }
 
     void emitDebugSignal(std::ostream& os, const RtlDebugSignal& entry) const {
         os << "- #" << entry.id << " " << entry.signal_name
            << " : " << logicType(entry.type) << unpackedDims(entry.type) << "\n";
         os << "  rtl_line: " << entry.rtl_line << "\n";
+        for (const auto& name : entry.rtl_aliases) os << "  rtl_alias: " << name << "\n";
         if (!entry.port_name.empty()) {
             os << "  port: " << entry.port_name;
             if (entry.port_element_index >= 0) os << "[" << entry.port_element_index << "]";
@@ -514,6 +555,10 @@ private:
         emitLocVector(os, entry.primary_locs);
         os << "  related:\n";
         emitLocVector(os, entry.related_locs);
+        if (!entry.origin_locs.empty()) {
+            os << "  origins:\n";
+            emitLocVector(os, entry.origin_locs);
+        }
         os << "  messages:\n";
         if (entry.messages.empty()) {
             os << "    - <none>\n";
@@ -938,8 +983,9 @@ private:
         }
         int pad = to_width - from_width;
         if (sign_extend && from_width > 0) {
-            return "({{" + std::to_string(pad) + "{" + value + "[" +
-                   std::to_string(from_width - 1) + "]}}, " + value + "})";
+            // A literal cannot be indexed directly in SystemVerilog.
+            const auto sign = partSelectExpr(value, from_width - 1, from_width - 1);
+            return "({{" + std::to_string(pad) + "{" + sign + "}}, " + value + "})";
         }
         return "({" + std::to_string(pad) + "'h0, " + value + "})";
     }
@@ -1004,6 +1050,15 @@ private:
                     };
                     return width + "'((" + multiplyOperand(ops[0]) + " * " +
                            multiplyOperand(ops[1]) + "))";
+                }
+                // Width optimization can narrow both inputs independently of
+                // the result. Make the add/subtract width explicit in SV.
+                if (op.op == beir::OpCode::Add || op.op == beir::OpCode::Sub) {
+                    auto sized = [&](const beir::Operand& value) {
+                        return resizeExpr(operand(value), widthOf(value.type), widthOf(op.type),
+                                          value.signed_view || value.constant.signed_view);
+                    };
+                    return "(" + sized(ops[0]) + " " + svBinaryOp(op.op) + " " + sized(ops[1]) + ")";
                 }
                 // BEIR width normalization can leave a bitwise operand wider
                 // than the operation result (for example after lowering a
@@ -1274,7 +1329,12 @@ std::vector<RtlDebugSignal> collectDebugSignals(const beir::Program& program,
 
 std::string emitDebugReport(const beir::Program& program,
                             const std::string& rtl_text) {
-    return Emitter(program).emitDebugReport(rtl_text);
+    return formatDebugReport(program, collectDebugSignals(program, rtl_text));
+}
+
+std::string formatDebugReport(const beir::Program& program,
+                              const std::vector<RtlDebugSignal>& signals) {
+    return Emitter(program).formatDebugReport(signals);
 }
 
 } // namespace pred::rtlgen

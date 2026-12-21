@@ -454,6 +454,10 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s1.ok()) return errorResult("s1apinorm", stageError(s1.error), stageContext(s1.error), current_debug_text);
         if (!s1.function) return errorResult("s1apinorm", "stage produced no function", std::nullopt, current_debug_text);
         current_debug_text = [&s1]() { return "latest successful stage: s1apinorm\n" + s1apinorm::debugPrint(*s1.function, s1.summaries); };
+        // Install the next diagnostic callback before releasing its
+        // predecessor. Only the latest successful stage is printable.
+        s0.program.reset();
+        surface = {};
 
         report_frontend_stage("s2validate");
         s2 = s2validate::validateFunctionAST(*s1.function);
@@ -464,12 +468,14 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s3.ok()) return errorResult("s3statementize", stageError(s3.error), stageContext(s3.error), current_debug_text);
         if (!s3.program) return errorResult("s3statementize", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s3]() { return "latest successful stage: s3statementize\n" + s3statementize::debugPrint(*s3.program); };
+        s1.function.reset();
 
         report_frontend_stage("s4cfg");
         s4 = s4cfg::buildCFGProgram(*s3.program);
         if (!s4.ok()) return errorResult("s4cfg", stageError(s4.error), stageContext(s4.error), current_debug_text);
         if (!s4.program) return errorResult("s4cfg", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s4]() { return "latest successful stage: s4cfg\n" + s4cfg::debugPrint(*s4.program); };
+        s3.program.reset();
 
         s5unroll::UnrollOptions unroll_options;
         unroll_options.max_iterations_per_loop = config.unroll_limit;
@@ -478,12 +484,14 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s5.ok()) return errorResult("s5unroll", stageError(s5.error), stageContext(s5.error), current_debug_text);
         if (!s5.program) return errorResult("s5unroll", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s5]() { return "latest successful stage: s5unroll\n" + s5unroll::debugPrint(*s5.program, s5.summaries); };
+        s4.program.reset();
 
         report_frontend_stage("s6inline");
         s6 = s6inline::inlineCFGProgram(*s5.program);
         if (!s6.ok()) return errorResult("s6inline", stageError(s6.error), stageContext(s6.error), current_debug_text);
         if (!s6.program) return errorResult("s6inline", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s6]() { return "latest successful stage: s6inline\n" + s6inline::debugPrint(*s6.program, s6.summaries); };
+        s5.program.reset();
 
         s7flatten::FlattenOptions flatten_options;
         flatten_options.max_leaf_symbols = config.max_leaf_symbols;
@@ -492,6 +500,7 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s7.ok()) return errorResult("s7flatten", stageError(s7.error), stageContext(s7.error), current_debug_text);
         if (!s7.program) return errorResult("s7flatten", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s7]() { return "latest successful stage: s7flatten\n" + s7flatten::debugPrint(*s7.program, s7.summaries); };
+        s6.program.reset();
 
         if (config.pipeline && config.pipeline->register_stages > 0) {
             for (const auto& group : s7.program->top.port_groups) {
@@ -512,18 +521,21 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s8.ok()) return errorResult("s8opnorm", stageError(s8.error), stageContext(s8.error), current_debug_text);
         if (!s8.program) return errorResult("s8opnorm", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s8]() { return "latest successful stage: s8opnorm\n" + s8opnorm::debugPrint(*s8.program, s8.summaries); };
+        s7.program.reset();
 
         report_frontend_stage("s9ssa");
         s9 = s9ssa::buildSSA(*s8.program);
         if (!s9.ok()) return errorResult("s9ssa", stageError(s9.error), stageContext(s9.error), current_debug_text);
         if (!s9.program) return errorResult("s9ssa", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s9]() { return "latest successful stage: s9ssa\n" + s9ssa::debugPrint(*s9.program, s9.summaries); };
+        s8.program.reset();
 
         report_frontend_stage("s10predicate");
         s10 = s10predicate::lowerPredicates(*s9.program);
         if (!s10.ok()) return errorResult("s10predicate", stageError(s10.error), stageContext(s10.error), current_debug_text);
         if (!s10.program) return errorResult("s10predicate", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s10]() { return "latest successful stage: s10predicate\n" + s10predicate::debugPrint(*s10.program, s10.summaries); };
+        s9.program.reset();
 
         s11beir::BEIROptions beir_options;
         beir_options.optimize = false;
@@ -532,9 +544,12 @@ PipelineResult compile(const PipelineConfig& config) {
         if (!s11.ok()) return errorResult("s11beir", stageError(s11.error), stageContext(s11.error), current_debug_text);
         if (!s11.program) return errorResult("s11beir", "stage produced no program", std::nullopt, current_debug_text);
         current_debug_text = [&s11]() { return "latest successful stage: s11beir\n" + beir::emitText(*s11.program); };
+        s10.program.reset();
         current_debug_signals = [&s11]() { return rtlgen::collectDebugSignals(*s11.program, ""); };
 
         beir_program = *s11.program;
+        if (config.rtl_debug_output != RtlDebugOutputKind::None)
+            beir_program.captureSources();
         beir::opt::Options optimization_options =
             beir::opt::parseOptions(config.beopt_args);
         if (config.use_circt) {
@@ -562,14 +577,17 @@ PipelineResult compile(const PipelineConfig& config) {
             return rtlgen::collectDebugSignals(beir_program, "");
         };
 
+        s11.program.reset();
         PipelineResult result;
-        if (config.pipeline && (config.pipeline->register_stages > 0 || config.pipeline->reset_enabled || !config.pipeline->input_valid_name.empty())) {
+        if (config.pipeline && (config.pipeline->register_stages > 0 || config.pipeline->reset_enabled ||
+                                !config.pipeline->input_valid_name.empty() || !config.pipeline->port_stages.empty())) {
             if (config.progress_callback) config.progress_callback("RTLzz pipeline scheduling and register materialization");
             result.pipeline_program = pipeline::build(beir_program, *config.pipeline);
             result.pipeline_report = result.pipeline_program->report;
         }
         const auto& debug_program = result.pipeline_program
             ? result.pipeline_program->rtl_program : beir_program;
+        std::unordered_map<beir::NodeId, std::vector<std::string>> aliases;
         switch (config.output_kind) {
         case OutputKind::Beir:
             result.output_text = result.pipeline_program
@@ -591,6 +609,7 @@ PipelineResult compile(const PipelineConfig& config) {
                     return errorResult("circt", detail, std::nullopt, current_debug_text, current_debug_signals);
                 }
                 result.output_text = std::move(circt_result.verilog);
+                aliases = std::move(circt_result.aliases);
             } else {
                 if (result.pipeline_program) {
                     result.output_text = config.rtl_module_body
@@ -602,15 +621,18 @@ PipelineResult compile(const PipelineConfig& config) {
                         : rtlgen::emitSystemVerilog(beir_program);
                 }
             }
-            if (config.rtl_debug_output == RtlDebugOutputKind::Structured) {
-                result.rtl_debug_signals =
-                    rtlgen::collectDebugSignals(debug_program, result.output_text);
-            } else if (config.rtl_debug_output == RtlDebugOutputKind::Text) {
-                result.rtl_debug_text = rtlgen::emitDebugReport(debug_program,
-                                                                result.output_text);
+            if (config.rtl_debug_output != RtlDebugOutputKind::None) {
+                auto signals = rtlgen::collectDebugSignals(debug_program, result.output_text);
+                for (auto &[id, names] : aliases)
+                    signals.at(id).rtl_aliases = std::move(names);
+                if (config.rtl_debug_output != RtlDebugOutputKind::Structured) {
+                    result.rtl_debug_text = rtlgen::formatDebugReport(debug_program, signals);
+                    if (result.pipeline_program)
+                        result.rtl_debug_text += pipeline::emitReport(*result.pipeline_program);
+                }
+                if (config.rtl_debug_output != RtlDebugOutputKind::Text)
+                    result.rtl_debug_signals = std::move(signals);
             }
-            if (result.pipeline_program && config.rtl_debug_output == RtlDebugOutputKind::Text)
-                result.rtl_debug_text += pipeline::emitReport(*result.pipeline_program);
             break;
         case OutputKind::PortMetadata:
             break;

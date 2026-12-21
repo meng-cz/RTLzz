@@ -1,63 +1,17 @@
 # RTLzz V2 Code Index
 
-本文档是当前代码树的逐文件索引。项目现在只保留 V2 编译路径：
+本索引仅收录 RTLzz 子项目 `src/` 目录下的 C++ 源文件和头文件。V2 编译流程如下。
 
 `S0 Clang18 AST -> S1 API norm -> S2 validate -> S3 statementize -> S4 CFG -> S5 unroll -> S6 inline -> S7 flatten -> S8 op norm -> S9 SSA -> S10 predicate -> S11 BEIR -> BEOPT -> optional automatic pipeline -> RTL (native or CIRCT HW/Comb/Seq)`
 
-## 回归测试流程
-
-总回归测试脚本：
-
-```bash
-source regression.sh
-```
-
-分别执行单项回归测试：
-
-```bash
-cmake -S . -B build
-cmake --build build --target predicate-expand -j2
-cmake --build build -j2
-git diff --check
-python3 scripts/differential_rtl.py testv2/fixtures/int_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/flatten_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/controlflow_misc.logic.cpp --top hls_main --cases 100
-python3 scripts/differential_rtl.py testv2/fixtures/inline_misc.logic.cpp --top hls_main --cases 100
-
-# 流水线回归：每个用例验证 1–8 个内部寄存器级，外部采样延迟为 N+1。
-for src in testv2/fixtures/pipeline_misc/*.logic.cpp; do
-  for stages in {1..8}; do
-    python3 scripts/differential_rtl.py "$src" --top hls_main --cases 100 --latency "$stages"
-    python3 scripts/differential_rtl.py "$src" --top hls_main --cases 100 --latency "$stages" --circt
-  done
-done
-
-# 真实硬件模块摘出的组合逻辑 example 回归；每个文件使用一个 LogicSubModule_* top。
-for src in testv2/example/*.logic.cpp; do
-  python3 scripts/differential_rtl.py "$src" --top 'LogicSubModule_*' --cases 100
-done
-```
-
-`scripts/differential_rtl.py` 通过 `predicate-expand --format portmeta` 获取端口元数据，通过 `--format rtl` 获取 RTL，然后使用 C++ oracle 与 Verilator 做随机输入差分。`testv2/example/*.logic.cpp` 中的每个输入文件代表一个从真实硬件中摘出的模块组合逻辑函数，使用目标函数名通配 `--top 'LogicSubModule_*'` 对每个 example 进行 RTL-DIFF 差分验证。
-
-除非明确指定，不然不需要运行或增加单元测试。
-
-## Build And Entry
-
-### `CMakeLists.txt`
-- 配置 C++17、libclang、`predicate-expand-objects` object library、`predicate-expand` CLI。
-- 自动发现 `src/**/*.cpp` 作为编译器实现源文件。
-- 自动发现 `testv2/*.cpp`，按文件名生成测试可执行文件并输出到 `build/testv2/`。
-
-### `main/main.cpp`
-- CLI 参数解析入口。
-- `--release` / `-r` 仅用于 RTL 输出，禁用调试文件及失败快照，优先于显式 debug 文件选项。
-- 读取输入源文件，组装 `rtlzz::CompileOptions`。支持 `--latency N` / `--clock-name NAME`；运算成本和时序容差通过 API 配置。
-- 支持 `--format rtl|beir|portmeta`，并转发 `--top`、`--vullib`、`--unroll-limit`、`--beopt`、`--clang-arg`。
+## Public API
 
 ### `src/rtlzz.hpp`
+- `RtlDebugMode::TextAndStructured` 同时返回报告和结构化位置。`RtlSignalDebugInfo` 的 `origin_locs`、`rtl_port_name`、`rtl_aliases` 分别给出原始位置、SV 端口名和 CIRCT 别名。
 - 公开 API 声明；实现和内部配置转换位于 `src/rtlzz.cpp`，公开头文件仅依赖标准库。
 - 提供 `rtlzz::CompileOptions`、`rtlzz::CompileResult`、强类型 `PipelineOperation` 和 `PipelineReport`。
+- `CompileOptions::port_stages` 按端口名指定从 0 开始的计算级，未指定的输入、输出分别位于首级和末级。
+- `CompileOptions::decomp` 控制可选宽算术拆分。`PipelineReport::intact_delay` 和 `decompositions` 记录原图估算和选定的分块或分段。
 - 流水线配置直接展开于 `CompileOptions`：N 个内部寄存器级、时钟、相对运算成本和时序容差（默认 5%）；N=0 保留组合路径。可选 reset 配置指定名称、极性和输入初值；`input_valid_name` / `output_valid_name` 成对指定 bool 标量端口，输出由后端独占驱动。
 - `PipelineReport::output_reset_values` 按端口名返回低位 limb 在前的初值；数组按 row-major 顺序逐元素独立补齐 limb。
 - `CompileOptions::progress_callback` 是可选状态回调，逐阶段报告 frontend、逐轮报告 backend optimizer；未设置时 API 保持静默。
@@ -75,7 +29,9 @@ done
 - `PipelineConfig::progress_callback` 由嵌入工具提供，用于报告 frontend 当前阶段和 backend 当前优化轮次。
 
 ### `src/pipelinev2/PipelineV2.cpp`
+- 调试模式在 S11 之后、BEOPT 之前保存来源图。RTL 发射后合并 CIRCT 别名，再按模式输出文本或结构化信息。
 - 串接完整 V2 pipeline。
+- 每个前端阶段成功后更新错误诊断回调，再释放已不需要的上游 IR。BEIR 优化期间保留 S11 原始程序，用于优化失败时的调试输出。
 - 在 S0 至 S11 每个 frontend 阶段开始前触发可选进度回调，并转发 BEIR optimizer 的实际轮次。
 - 在 S7 后可提前输出端口 metadata。
 - 在 S11 后调用 BEIR optimizer，再输出 BEIR 文本或 SystemVerilog。
@@ -94,6 +50,7 @@ done
 ## Debug Support
 
 ### `src/debug/DebugLoc.h`
+- `inlined_at` 共享嵌套调用链。S6 克隆缓存的子图时追加外层调用点并复用相同栈帧。
 - 定义源位置 `DebugLoc`。
 
 ### `src/debug/RTLZZException.h`
@@ -106,6 +63,28 @@ done
 ## S0 Clang18 production frontend
 
 `src/pipelinev2/PipelineV2.cpp` 使用 `src/s0clang18/s018bridge.cpp` 的 `buildS0ProgramWithClang18` 进入生产流水线。`src/s0clang18/s014init.cpp` 处理显式 `{}`、聚合和数组初始化，保留无初始化器声明的区别；S7 将显式空构造展平为各叶子的零赋值。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/s0clang18/s0clang18.hpp` | 定义前端分步执行选项、阶段编号和中间状态，生成 lambda 捕获参数及其传递方式。 |
+| `src/s0clang18/s001session.hpp` / `src/s0clang18/s001session.cpp` | 建立 Clang 解析会话，管理 AST 和源码上下文。 |
+| `src/s0clang18/s002sourceloc.hpp` / `src/s0clang18/s002sourceloc.cpp` | 将源码位置和范围转换为调试位置。 |
+| `src/s0clang18/s003ports.hpp` / `src/s0clang18/s003ports.cpp` | 收集端口 pragma 和全局端口声明。 |
+| `src/s0clang18/s004top.hpp` / `src/s0clang18/s004top.cpp` | 匹配并选择顶层函数。 |
+| `src/s0clang18/s005semantic.hpp` / `src/s0clang18/s005semantic.cpp` | 按 Clang 声明建立语义实体索引。 |
+| `src/s0clang18/s006type.hpp` / `src/s0clang18/s006type.cpp` | 将 Clang 类型转换为前端类型。 |
+| `src/s0clang18/s007consteval.hpp` / `src/s0clang18/s007consteval.cpp` | 求值常量、整数和布尔表达式。 |
+| `src/s0clang18/s008record.hpp` / `src/s0clang18/s008record.cpp` | 收集结构体字段和构造函数信息。 |
+| `src/s0clang18/s009reachability.hpp` / `src/s0clang18/s009reachability.cpp` | 构建从顶层函数可达的调用图，为 Clang 已解析的重载分配唯一名称。 |
+| `src/s0clang18/s010templates.hpp` / `src/s0clang18/s010templates.cpp` | 解析函数模板特化及其参数绑定。 |
+| `src/s0clang18/s011lambdas.hpp` / `src/s0clang18/s011lambdas.cpp` | 识别 lambda 捕获及其声明，区分同名局部变量，记录按值捕获的副本并转发嵌套调用需要的捕获参数。 |
+| `src/s0clang18/s012expr.hpp` / `src/s0clang18/s012expr.cpp` | 构建表达式和左值节点，解析构造调用和 lambda 捕获实参。 |
+| `src/s0clang18/s013stmt.hpp` / `src/s0clang18/s013stmt.cpp` | 构建语句、复合语句和函数体。在声明处生成捕获副本，保留复合赋值的单一左值。 |
+| `src/s0clang18/s014init.hpp` / `src/s0clang18/s014init.cpp` | 区分初始化形式并构建聚合初始化。 |
+| `src/s0clang18/s015calls.hpp` / `src/s0clang18/s015calls.cpp` | 绑定普通调用、成员调用和内置 API。 |
+| `src/s0clang18/s016portlift.hpp` / `src/s0clang18/s016portlift.cpp` | 分析全局端口依赖并提升为隐式参数。 |
+| `src/s0clang18/s017validate.hpp` / `src/s0clang18/s017validate.cpp` | 校验前端 AST 并收集诊断。 |
+| `src/s0clang18/s018bridge.hpp` / `src/s0clang18/s018bridge.cpp` | 组织 Clang 前端各阶段，生成 S0Program。 |
 
 ## S0 compatibility AST / native builder
 
@@ -134,13 +113,10 @@ done
 - 声明 VUL/fixint 类型和 API 识别辅助枚举与函数。
 
 ### `src/s0ast/S0VulTypeRecognizer.cpp`
-- 识别 `Int<N>`、bool、标准整数、array、struct 等 V2 支持类型。
+- 识别 `Int<N>`、bool、标准整数、array、struct 等 V2 支持类型，按 Clang 规范类型区分整数别名与记录类型。
 
 ### `src/s0ast/S0VulOpRecognizer.cpp`
 - 识别 fixint 相关 API/operator surface form，供 S0 AST builder 构造 V2 AST。
-
-### `src/s0ast/checklist*.md`
-- S0 子阶段语义确认记录。
 
 ## S1 API Normalization
 
@@ -154,9 +130,6 @@ done
 - 将 Int API call lowering 为 S1 hardware op。
 - 将所有变量声明规范化为单纯 `Decl`，并按原 init 形式追加 assign/construct/call 等语义节点。
 
-### `src/s1apinorm/checklist.md`
-- S1 语义确认记录。
-
 ## S2 Validate
 
 ### `src/s2validate/S2Validate.h`
@@ -166,9 +139,6 @@ done
 - 校验 V2 支持的 C++ 子集。
 - 检查名字、作用域、调用解析、helper/lambda/struct metadata、递归、非法参数和非法引用/指针/aggregate 端口。
 
-### `src/s2validate/checklist.md`
-- S2 语义确认记录。
-
 ## S3 Statementize
 
 ### `src/s3statementize/S3Statementize.h`
@@ -176,11 +146,8 @@ done
 - 从此阶段开始 symbol id 要求为 function 内唯一。
 
 ### `src/s3statementize/S3Statementize.cpp`
-- 提升复杂表达式中的 call、副作用、构造和求值顺序敏感表达式。
+- 提升复杂表达式中的 call、副作用、构造和求值顺序敏感表达式。赋值先计算右侧，再计算一次左侧地址。
 - 生成显式临时变量和顺序 statement，附加 operand-level signed view。
-
-### `src/s3statementize/checklist.md`
-- S3 语义确认记录。
 
 ## S4 CFG
 
@@ -195,21 +162,16 @@ done
 ### `src/s4cfg/S4LowerFunctionExits.cpp`
 - 统一函数 return value slot 和 return exit。
 
-### `src/s4cfg/checklist.md`
-- S4 语义确认记录。
-
 ## S5 Unroll
 
 ### `src/s5unroll/S5Unroll.h`
 - 声明 loop unroll result/options/debug print。
 
 ### `src/s5unroll/S5Unroll.cpp`
-- 静态分析并完全展开当前硬件子集支持的循环。
+- 静态分析并完全展开当前硬件子集支持的循环。按计数器存储位宽更新，按整数提升后的位宽和符号比较边界。
 - 支持 pre-test/post-test loop、nested loop、dynamic continue，以及 dynamic break 的 enable-flag masking。
 - clone loop body 时为声明变量重新分配 function 内唯一 symbol id。
-
-### `src/s5unroll/checklist.md`
-- S5 语义确认记录。
+- 每次展开独立复制分支、switch 和返回值中的数组下标，再代入本次迭代值。
 
 ## S6 Inline
 
@@ -218,12 +180,10 @@ done
 
 ### `src/s6inline/S6Inline.cpp`
 - 在 CFG 层 clone callee CFG、绑定参数、重命名局部、连接 return blocks 到 caller continuation。
-- 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。
-- 参数重新绑定时保留扩宽 cast 的源 signed view，确保 builtin 有符号字段到更宽整数的符号扩展；等宽／窄化 cast 继续按位复制／截断。
+- 每个调用者单独维护已用符号名。单次正向遍历同时处理新追加的续接块，内联完成后统一重建前驱和后继。`testv2/s6inline_test.cpp` 覆盖连续调用、名称冲突和控制流边。
+- 支持 helper/lambda、多级调用、重载、loop body 内调用和递归检测。绑定数组元素引用时保存调用点的下标，只重映射被调用函数内部的下标。
+- 参数重新绑定时为赋值、构造和扩宽 cast 保留源操作数的有符号视图。等宽和窄化 cast 继续按位复制或截断。
 - `ConstRef` 的 lvalue 实参直接绑定为 caller lvalue alias；全局输入端口提升出的只读聚合参数不会在每个 helper 调用点复制并于 S7 重复展平。rvalue const-ref 仍创建独立存储。
-
-### `src/s6inline/checklist.md`
-- S6 语义确认记录。
 
 ## S7 Flatten
 
@@ -238,9 +198,6 @@ done
 - leaf-symbol 计数使用无溢出的 `size_t` 边界判断；默认仅受地址空间与内部 `SymbolId` 表示范围约束。
 - 维护输入/输出端口的原始数组形态和展开后的 leaf signal 列表。
 
-### `src/s7flatten/checklist.md`
-- S7 语义确认记录。
-
 ## S8 Operation Normalize
 
 ### `src/s8opnorm/S8Norm.h`
@@ -248,15 +205,13 @@ done
 
 ### `src/s8opnorm/S8Norm.cpp`
 - 规范化 Int/builtin 整数语义、宽度扩展/截断、cast、slice、bit、concat、repeat、reduce、比较和算术。
+- 混合有符号和无符号的大小比较先分别做符号扩展和零扩展，再以统一位宽做有符号比较。
 - 将字面常量解析为 `vector<uint64_t> + valid_width`。
 - 对常量除数 div/mod 做 lowering；二次幂转截取/移位，其他常量使用乘法/移位序列。
 
-### `src/s8opnorm/S81StateUpgrade.hpp/.cpp`
+### `src/s8opnorm/S81StateUpgrade.hpp` / `src/s8opnorm/S81StateUpgrade.cpp`
 - S8 结束、S9 SSA 前的分支局部组合计算提升：从最深分支向外处理，复制定义为带 `__s81_state_up_` 前缀的新临时信号，并递归重命名单前驱后代中的使用。
 - 仅提升无副作用、总定义的 Assign/静态组合 Op；动态读写、数组查找、端口写入、重定义或跨分支合流可见的值均保守保留在原分支中。
-
-### `src/s8opnorm/checklist.md`
-- S8 语义确认记录。
 
 ## S9 SSA
 
@@ -265,10 +220,8 @@ done
 
 ### `src/s9ssa/S9SSA.cpp`
 - 对 S8 scalar CFG 做 SSA conversion。
+- 利用已验证无环的 CFG，在逆拓扑序中一次计算有序的块入口活跃符号。按剩余后继数回收或移交 SSA 环境，并保留出口环境供端口取值。`testv2/s9ssa_test.cpp` 覆盖共享 switch 目标、不可达前驱和跨块合流。
 - 插入/表示 phi 或等价 merge，拆分 lookup write 到逐元素 mux/guarded value。
-
-### `src/s9ssa/checklist.md`
-- S9 语义确认记录。
 
 ## S10 Predicate
 
@@ -276,12 +229,15 @@ done
 - 定义 predicate-lowered value graph、definitions、final values 和 debug output。
 
 ### `src/s10predicate/S10Predicate.cpp`
-- 将 SSA control/data merge lowering 为 predicate/value dependencies。
+- 将 SSA control/data merge lowering 为 predicate/value dependencies。用所在块的执行条件保护 switch 比较和默认分支。
 - 内部包含只读 verify/simplify 子阶段，检查 S10 输出结构一致性。
 - 只读校验中的布尔表达式通过稳定节点 ID 规范化 `And/Or`、hash-consing 复用节点；结构等价比较缓存节点对，蕴含缓存先于结构比较和 BDD 查询，以避免深层共享 guard DAG 的指数重复遍历。
+- 对提前退出后的控制流汇合，校验器在共享布尔表达式中合并互补的分支，保留其他退出路径。BDD 节点和 apply 缓存合计最多 524,288 项。达到上限后释放该次校验的 BDD，对当前和后续未命中的查询调用 `impliesBySat`。仅编码两个 guard 可达的子图，只有 `使用条件 && !定义条件` 不可满足时才通过。该过程只读，不改变生成的谓词图。
 
-### `src/s10predicate/checklist.md`
-- S10 语义确认记录。
+### `src/logic/CnfSolver.hpp`
+- 单元传播只访问刚被赋为假的文字所属子句，决策时跳过当前路径上之前已满足的子句前缀，回溯时恢复扫描位置。无预算限制的校验先试探各变量的正反取值，只将可推出矛盾的取值排除。
+- S10 和 BEIR 谓词优化共用的 CNF 编码与 DPLL 求解器，支持单元传播、显式栈回溯和多次假设查询。S10 使用完整搜索。BEIR 优化保留搜索节点预算，超限返回未知。
+- `testv2/cnf_solver_test.cpp` 穷举三变量子句集合及部分赋值，检查预算、回溯和多次查询。`testv2/s10predicate_test.cpp` 检查按字段分组的 18 槽提前退出条件能否覆盖读取。`testv2/fixtures/coverage/rob_early_exit.logic.cpp` 对 16 槽 ROB 的提前退出扫描做 C++ 与 RTL 差分测试。
 
 ## S11 BEIR
 
@@ -293,15 +249,17 @@ done
 - 恢复 V2 端口 metadata，数组端口保持 BEIR 原生 array port 形态。
 - 将 lookup 转为 BEIR array lookup，保留后端识别常量查找表的机会。
 
-### `src/s11beir/checklist.md`
-- S11 结构差异和语义确认记录。
-
 ## Backend BEIR And RTL
 
 ### `src/backend/beir.hpp`
+- `MutableProgram::program()` 提供只读视图。原地改写用 `editDriver`，需要追加临时节点时用 `editWithTemps`，完整替换用 `replaceDriver`。回调以返回值报告修改，追加节点后须按 ID 重新获取原图引用。
+- `Program::driverOf`、`sameType`、`identicalOperand` 提供通用查找与结构比较。代数规则中的值等价有单独的判定。
 - 定义 BEIR program、signal、port、operand、operation、mutable program API；`OperationKind::Case` 使用 `[condition, value, ..., default]` 布局并采用首个真条件优先语义。
 
 ### `src/backend/beir.cpp`
+- `topologicalOrder` 按需缓存稳定拓扑序，`ensureValueFacts` 复用该顺序。图改动后下次请求会重算，当前遍历保留原顺序。`liveNodes` 和 `useCounts` 返回快照，后者包含可观察节点的外部引用。`uses` 按需建立反向边，保留重复操作数的槽位，追加和替换驱动时增量维护。
+- `appendTemp` 通过名称索引避免冲突。`driverChanged` 同步类型和调试信息，触发分析失效。`mergeDuplicates` 批量合并 CSE 来源，`replaceAliases` 在记录直接来源后压缩链并保留各段符号视图。
+- `Program::captureSources` 在优化前按 `Signal::source_id` 保存原始位置、调用链及输入边。`MutableProgram::replaceAliases` 记录直接合并边，DCE 压缩仅重排运行图的节点编号。
 - BEIR text dump、validation、operation/type helpers、mutable builder 实现；Ite/Case 位值分析按结果位宽合并所有可达分支的已知位，常量条件可裁掉不可达结果并继续常量化。
 
 ### `src/backend/beopt.hpp`
@@ -319,13 +277,15 @@ done
 - 代数化简；支持 Ite 的常量条件和等值分支折叠；Case 会删除恒假分支、在恒真分支处截断后续分支，并折叠全部结果相同的选择。
 
 ### `src/backend/beopt_boolean.hpp`
+- 单次蕴含查询的边对记录使用局部哈希表，查询结束时通过 `std::pmr::monotonic_buffer_resource` 批量释放。
+- 同一 DAG 在查询间按有向边对复用已完成的蕴含检查，最多缓存 65,536 项。输入关系变更会使缓存失效，搜索预算耗尽的查询不会写入共享缓存。`testv2/beopt_boolean_test.cpp` 验证重复查询、补边和关系更新。
 - 输入关系证明后保存内存快照；AIG 优化完成、真值表之前单独拓扑重建一轮，按稳定输入标识重传播蕴含/互斥关系并化简，不重复证明。
-- Boolean DAG 构建后证明输入之间的互斥、蕴含、等价/互补关系：先用比较运算符规则证明常量 Eq/Ne 等关系，一般输入对不设对数上限，按三级驱动锥公共信号索引筛选，并使用叶子比较约束的局部布尔枚举证明；支持共享操作数的六种比较、交换操作数及无符号常量阈值关系。关系随重建共享，用于 AND/OR 常量化、冗余条件删除及等价输入合并；未知结果不改写。预算及 FPU 验证见 [`testv2/bool_input_relations.md`](testv2/bool_input_relations.md)。
+- Boolean DAG 构建后证明输入之间的互斥、蕴含、等价/互补关系：先用比较运算符规则证明常量 Eq/Ne 等关系，一般输入对不设对数上限，按三级驱动锥公共信号索引筛选，并使用叶子比较约束的局部布尔枚举证明；支持共享操作数的六种比较、交换操作数及无符号常量阈值关系。关系随重建共享，用于 AND/OR 常量化、冗余条件删除及等价输入合并；未知结果不改写。
 - 局部代数扫描后、真值表前执行最多 3 轮 AIG 重建和平衡：AND/补边统一表示常量、反相及 OR；拓扑重建传播常量和合并相同表达式。仅展开单扇出、非输出边界区域（深度最多 8、叶子最多 64），按到达深度优先合并，仅接受严格降深的平衡改写。
 - DAG 导入后、真值表前增加最多 4 轮拓扑扫描，检查深度 3 驱动锥的幂等、互补及吸收模式，无变化提前退出；复用常量/互补项/MUX 规则，XOR 统一输入极性并化简互补数据臂。补边直接实现双重否定、德摩根归一化，避免双向展开。
 - 所有标量一位信号统一导入多输入、多输出 AND/补边 DAG；Assign、NOT、AND/OR/XOR、一位 Eq/Ne、ITE 和合法 Case 导入为内部逻辑，Case 保留首真优先语义。多位操作产生的一位结果及不支持的操作作为不透明输入，外部消费者和可观察端口标为输出。
 - 图内执行常量传播、规范化结构共享及有界局部代数化简；单扇出且不跨输出边界的局部区域进行精确真值表改写，最多 16 输入、8 层、256 个内部节点，全 pass 真值表分析预算为 268435456 个行/节点工作单位，仅接受 AND 节点数下降的替换。
-- 统一重建各输出并再次合并共享结构，只发射可达节点；尽量复用原有信号避免重复运行不断生成临时节点。pass 自带 BEIR DCE，不依赖外部 CSE/Constant/DCE 开关。实现及边界约束见 [`boolnorm.md`](boolnorm.md)。
+- 统一重建各输出并再次合并共享结构，只发射可达节点；尽量复用原有信号避免重复运行不断生成临时节点。pass 自带 BEIR DCE，不依赖外部 CSE/Constant/DCE 开关。
 
 ### `src/backend/beopt_assign_chains.hpp`
 - assignment chain 简化。
@@ -334,23 +294,37 @@ done
 - common subexpression elimination。
 
 ### `src/backend/beopt_dce.hpp`
-- dead code elimination。
+- 调用 `MutableProgram::removeDeadNodes`，按可观察根计算存活集并压缩节点，同时重映射操作数、端口元素和调试引用。
+
+### `testv2/beir_dag_test.cpp`
+- 覆盖重复消费边、存活计数、图增长、拓扑序与位值失效、端口及调试引用重映射、别名链符号视图和环检测。
 
 ### `src/backend/beopt_predicate.hpp`
+- 同一边界需要验证两个极性且预算充足时，共用一次可达公式提取与 CNF 编码，保留两个方向独立的搜索预算。
 - predicate/guard 相关 BEIR 优化。
-- 当前下沉流程、预算覆盖范围及静态性能风险见 [`sinkpred.md`](sinkpred.md)。
-- `PredicateRelations::implies/isExclusive` 对调用者统一返回 Proven/Unknown；详细查询另区分 Proven、Counterexample 和 ResourceLimit。SAT/DPLL 证明按单次查询实际可达的公式和原子数限制资源，超限只使该查询返回 Unknown，不停止后续节点或更小子树的证明。
+- `PredicateRelations::implies/isExclusive` 对调用者统一返回 Proven/Unknown；详细查询另区分 Proven、Counterexample 和 ResourceLimit。SAT/DPLL 证明按单次查询可达的公式数、原子数以及每个极性的搜索节点数限制资源，超限只使该查询返回 Unknown，不停止后续节点或更小子树的证明。
 - 下沉从候选 Ite 沿消费者遍历至首个 Ite 数据臂，逐使用位置收集启用条件，要求全部条件蕴含候选 guard 的同一极性。直接输出、条件端口、Case/Call 边界保守放弃；候选及消费者边遍历预算在分析期间生效，超限不授权改写。按驱动图逆拓扑顺序处理 Ite，成功后立即提交 Assign、更新 use 边并清空证明缓存，使上游候选能穿过已消除的下游选择；不再调用全路径 demand-context/support 分析。
 
 ### `src/backend/beopt_width.hpp`
+- 按有符号数使用的信号和折叠后的正整数字面量保留符号位，避免缩窄后再扩展时把正数解释为负数。
 - width 相关优化和裁剪；支持 operand signed view 影响的扩展语义；Case 的结果宽度取所有分支值与默认值的合并需求，条件保持一位，结果需求反向传播到每个值分支。
 
 ### `src/backend/pipeline.hpp` / `src/backend/pipeline.cpp`
 - 独立流水线 IR 保留组合 BEIR、节点阶段、物化图及寄存器 D/Q 边界表。
-- 确定性搜索时序基准，并在相对时序容差硬约束内局部移动节点，减少实际寄存器总位数；不拆分单个运算。
+- `Graph` 将端口级数固定在每个元素节点上。调度和代价评估均检查固定级数，拒绝未知端口、越界级数和逆向数据依赖。
+- `minimumDelay` 二分搜索可行的最长级延迟，供候选比较与最终调度复用。`build` 在启用 `decomp` 时先选择计算图，再在生产者与消费者允许的级数范围内移动节点以减少寄存器位数。
 - 对齐数据、条件、索引和数组依赖，共享延迟链，常量不插寄存器；物化后不运行组合 BEOPT。
 - 数据物化后生成独立 valid 链，各数据寄存器由来源阶段 valid 使能，直接 valid 引用重定向至计算阶段节点；valid 每周期推进，报告包含完整链位数。
 - 报告各级估计延迟和寄存器位数；输出保持外部寄存器 D wire，N 个内部级对应外部输出采样 N+1 周期。
+
+### `src/backend/pipeline_delay.hpp` / `src/backend/pipeline_delay.cpp`
+- `pipelineOperationName` 提供操作的配置名。`validateDelayModel` 检查 `PipelineDelayModel` 的操作和系数。`estimateDelay` 按固定权重覆盖、用户规则、内置默认值的顺序选择代价。
+- `cost` 按位宽、树深度、输入数、选择级、乘法规模、压缩级和扇出计算代价。`multiplyOperand` 还原前端扩展之前的有效输入，供估算和分块复用。
+
+### `src/backend/pipeline_decomp.hpp` / `src/backend/pipeline_decomp.cpp`
+- `select` 识别乘法前的扩展，按代价选择候选运算，并调用全图调度回调比较原图、联合拆分和逐点调整的结果。
+- `variants` 提供矩形乘法分块和等宽或不等宽进位分段。`Builder::multiply` 生成含符号位处理、对齐和截断的部分积加法树。`Builder::add` 生成加法、减法和单比特带进位加法的分段进位链。
+- `rewrite` 追加临时节点，保留原节点编号、端口和扇出，返回调试报告中的拆分说明。
 
 ### `src/backend/pipeline_valid.hpp` / `src/backend/pipeline_valid.cpp`
 - 在 frontend 中校验 valid 端口名、bool 标量类型和方向，禁止用户访问由后端独占的 valid 输出。
@@ -367,13 +341,15 @@ done
 - 声明 SystemVerilog emitter。
 
 ### `src/backend/rtlgen.cpp`
+- `SourceResolver` 回溯合并与消除的定义，并沿临时节点找到保留的使用者。流水线拆分与寄存器继承 `source_id`。`signalLines` 一次索引 RTL 标识符，`collectDebugSignals` 与 `formatDebugReport` 共享同一批结构化记录。
 - 将 BEIR program emit 为 synthesizable SystemVerilog。流水线重载按寄存器表发射非阻塞 `always_ff`，可选同步复位／保持分支直接使用字面量；常量表识别不跨寄存器边界。
-- 乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
-- 支持 scalar/array ports、BEIR lookup、assign/operation lowering。
+- 加减法显式对齐结果位宽。乘法分别按左右操作数的 signed view 扩展/截断到结果位宽，再以无符号位模式相乘并显式截断，保证混合符号语义不依赖 BEOPT。
+- 支持 scalar/array ports、BEIR lookup、assign/operation lowering。符号扩展通过静态位选提取符号位，兼容未折叠的字面量。
 - 原生 BEIR Case 输出为带完整 default 的 `always_comb unique case (1'b1)`，向 RTL 工具声明分支条件互斥；省略位宽适配后的赋值表达式与 default 完全相同的分支。
 
 ### `src/backend/circt_bridge.hpp` / `src/backend/circt_bridge.cpp`
-- 组合 BEIR 和物化后的 `pipeline::Program` 共用 Lowerer 及单一 `emitSystemVerilogImpl` 工具调用路径，生成 HW/Comb/Seq；已有组合优化之后执行 `--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules --prettify-verilog --export-verilog`。
+- `Lowerer::collectAliases` 通过 MLIR SSA 定义所属的 BEIR 节点和 SV 导出的融合位置追踪重命名的临时信号。
+- 组合 BEIR 和物化后的 `pipeline::Program` 共用 Lowerer 及单一 `emitSystemVerilogImpl` 工具调用路径，生成 HW/Comb/Seq；保留 BEOPT 确定的运算位宽，避免二次范围收窄丢失进位。组合优化之后执行 `--lower-seq-compreg-ce --lower-seq-to-sv --lower-comb --canonicalize --cse --hw-legalize-modules --prettify-verilog --export-verilog`。
 - 寄存器 Q 预先登记，Seq 时序边界不按组合 Assign 展开；数组寄存器逐元素生成，Lookup/Assign 通过统一数组 SSA 解析访问 Q。控制端口显式收集并参加绑定／数组包装，支持同步复位、宽位初值和 valid 使能。
 - 支持标量组合运算、首真优先 Case、Aggregate-backed signal Lookup、动态位/片选择和动态位/片写入；module-body 端口绑定按 row-major 还原全部数组维度（包括单元素数组）；动态操作被 lower 为明确的组合选择网络。
 - `--circt` / `CompileOptions::use_circt` 显式启用。CIRCT 缺失、IR 不支持或优化失败均为编译错误，不回退 native emitter；非 release 调用保留输入 MLIR、导出输出和 stderr 以供诊断。
