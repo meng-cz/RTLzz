@@ -60,6 +60,7 @@ struct PipelineResult {
     std::vector<rtlgen::RtlDebugSignal> error_rtl_debug_signals;
     std::vector<rtlgen::RtlDebugSignal> error_signal_debug_signals;
     std::string error;
+    std::optional<DebugLoc> error_loc;
 
     bool ok() const { return error.empty(); }
 };

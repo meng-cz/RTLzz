@@ -275,6 +275,51 @@ static void caseGuards() {
         CHECK(active<=1);
     }
 }
+static void caseDefaultBranches() {
+    // A request may depend on its own response through an intermediate
+    // Case arm which returns the default address. The real stall path
+    // is disjoint, so the response must not drive the address mux.
+    Program p;
+    const auto present = node(p, "present", 1);
+    const auto reply = node(p, "reply", 1);
+    const auto stall = node(p, "stall", 1);
+    const auto address = node(p, "address", 8);
+    const auto absent = operation(p, OperationKind::Unary, OpCode::LogicNot, {present}, 1);
+    const auto room = operation(p, OperationKind::Unary, OpCode::LogicNot, {stall}, 1);
+    const auto got = binary(p, OpCode::BitAnd, room, reply, 1);
+    const auto result = operation(p, OperationKind::Case, OpCode::None,
+                                  {absent, literal(0), got, address, stall, literal(0), address});
+    output(p, result);
+    MutableProgram g(p);
+    CHECK(simplifyCaseGuards(g));
+    CHECK(caseBranchCount(*g.program().signal(result.node).driver) == 2);
+    CHECK(!g.liveNodes()[reply.node]);
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        const std::map<std::string,uint64_t> input{
+            {"present", bits&1}, {"reply", (bits>>1)&1}, {"stall", bits>>2}, {"address", 53}};
+        CHECK(eval(p,p.outputs[0],input)==eval(g.program(),p.outputs[0],input));
+    }
+
+    // A branch equal to the default can still mask another branch.
+    // Removing it before forming the exclusion prefix would break x=y=1.
+    Program ordered;
+    auto x = node(ordered,"x",1), y = node(ordered,"y",1);
+    auto first = operation(ordered, OperationKind::Case, OpCode::None,
+                           {x,literal(9),y,literal(7),literal(9)});
+    auto uniform = operation(ordered, OperationKind::Case, OpCode::None,
+                             {x,literal(5),y,literal(5),literal(5)});
+    output(ordered,first);
+    output(ordered,uniform);
+    MutableProgram og(ordered);
+    CHECK(simplifyCaseGuards(og));
+    CHECK(caseBranchCount(*og.program().signal(first.node).driver)==1);
+    CHECK(og.program().signal(uniform.node).driver->kind==OperationKind::Assign);
+    for (unsigned bits=0;bits<4;++bits) {
+        const std::map<std::string,uint64_t> input{{"x",bits&1},{"y",bits>>1}};
+        for (const auto& name:ordered.outputs)
+            CHECK(eval(ordered,name,input)==eval(og.program(),name,input));
+    }
+}
 static void randomCaseGuards() {
     uint32_t seed=0x71ab923u;
     auto random=[&]() { seed=seed*1664525u+1013904223u; return seed; };
@@ -389,4 +434,4 @@ static void postSinkingCleanup() {
     auto boolean_only = parseOptions({"none", "boolean"});
     CHECK(boolean_only.boolean_control_normalization);
 }
-int main() { relations(); muxes(); generalMuxTrees(); caseGuards(); randomCaseGuards(); trees(); postSinkingCleanup(); }
+int main() { relations(); muxes(); generalMuxTrees(); caseGuards(); caseDefaultBranches(); randomCaseGuards(); trees(); postSinkingCleanup(); }

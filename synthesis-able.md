@@ -86,8 +86,8 @@
 6. 循环展开迭代数必须不超过 `--unroll-limit`/`max_iterations_per_loop`。
 7. 支持嵌套循环。
 8. 支持循环内 `break` 和 `continue`；`break`/`continue` 只能出现在合法循环上下文中。
-9. 支持 `switch/case/default`。
-10. `switch` 不支持 fall-through；每个 case/default 必须以 `break` 或 `return` 结束。
+9. 支持 `switch/case/default`，允许多个连续标签共享同一段代码，包括夹在连续标签之间的 `default`。
+10. 建议每组 `case/default` 共用的代码以 `break` 或 `return` 结束，避免依赖有操作的分支贯穿。
 11. 顶层函数只能 `return;` 或自然结束，不能返回值。
 
 ## 表达式与运算

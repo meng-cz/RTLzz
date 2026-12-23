@@ -265,14 +265,28 @@ public:
         std::vector<Id> bases;
         for (std::size_t i=0;i<caseBranchCount(op);++i)
             bases.push_back(simplify(convert(op.operands[2*i])));
-        std::vector<Id> results;
+        std::vector<Operand> retained;
+        retained.reserve(op.operands.size());
+        const auto& fallback = op.operands.back();
         for (std::size_t i=0;i<bases.size();++i) {
+            // The explicit branch is redundant once every later guard
+            // excludes it. Keep it in bases for that exclusion, even when
+            // its payload is identical to the default. Keeping the mux too
+            // can create a spurious dependency on a downstream response.
+            const auto& value = op.operands[2*i+1];
+            if (identicalOperand(value, fallback)) continue;
             // For native ordered Case as well as flattened muxes: earlier
             // *unmasked* conditions form a balanced, shared prefix OR.
             const Id prefix=tree(bases,0,i,true);
-            results.push_back(simplify(land(bases[i],prefix^1u)));
+            retained.push_back(emit(simplify(land(bases[i],prefix^1u))));
+            retained.push_back(value);
         }
-        for (std::size_t i=0;i<results.size();++i) op.operands[2*i]=emit(results[i]);
+        if (retained.empty()) {
+            setAssign(op, fallback, op.type, "all case branches match the default");
+            return;
+        }
+        retained.push_back(fallback);
+        op.operands = std::move(retained);
     }
 };
 } // namespace case_guard_detail
@@ -287,7 +301,7 @@ inline bool simplifyCaseGuards(MutableProgram& graph,unsigned max_terms=4096) {
     const auto count=program.signals.size();
     for (NodeId id=0;id<count;++id) {
         if (!live[id] || !program.signal(id).driver ||
-            program.signal(id).driver->kind!=OperationKind::Case) continue;
+            !hasValidCaseShape(*program.signal(id).driver)) continue;
         auto op=*program.signal(id).driver;
         guards.runCase(op);
         replacements.emplace_back(id,std::move(op));

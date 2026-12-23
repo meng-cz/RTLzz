@@ -57,7 +57,7 @@ void hls_main() {
     // Shared labels, fallthrough, default and a shadowed local.
     uint32_t value = 3;
     switch (code & 7u) {
-    case 0: ;
+    case 0:
     case 1:
         value += 5u;
         // fall through
@@ -69,7 +69,9 @@ void hls_main() {
         value = acc + code;
         break;
     }
+    case 4:
     default:
+    case 6:
         value = enable ? acc : code;
     }
     dispatch = value;

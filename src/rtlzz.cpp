@@ -183,6 +183,7 @@ CompileResult compileSource(const CompileOptions& options, OutputKind output_kin
     if (!result.ok()) {
         CompileResult out;
         out.error = result.error;
+        out.error_loc = convertLoc(result.error_loc);
         out.error_debug_text = result.error_debug_text;
         out.error_debug_codelines = result.error_debug_text.empty()
             ? std::vector<std::string>{}

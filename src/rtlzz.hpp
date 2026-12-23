@@ -213,6 +213,8 @@ struct CompileResult {
     std::string error;
     // Available for pipeline, valid-channel or reset-evaluation compilation regardless of debug mode.
     std::optional<PipelineReport> pipeline_report;
+    // Primary source of a stage diagnostic, independent of rtl_debug.
+    std::optional<SourceLoc> error_loc;
 
     bool ok() const;
 };

@@ -422,25 +422,20 @@ StmtBuildResult buildSwitchCases(const StmtBuildContext& context,
     }
 
     for (const clang::Stmt* child : compound->body()) {
-        if (const auto* case_stmt = llvm::dyn_cast<clang::CaseStmt>(child)) {
-            auto value = buildExprRequired(context, case_stmt->getLHS());
-            appendDiagnostics(result, value.diagnostics);
-            current = &startCase(std::move(value.expr));
-            const clang::Stmt* sub = case_stmt->getSubStmt();
-            if (sub && !llvm::isa<clang::NullStmt>(sub)) {
-                appendBuiltToCurrent(buildStmt(context, sub));
+        // Clang nests consecutive labels under the first SwitchCase. Leave
+        // the leading clauses empty so S4 can enter the single shared body
+        // from any label, including a default in the middle of the group.
+        while (const auto* label = llvm::dyn_cast_or_null<clang::SwitchCase>(child)) {
+            if (const auto* case_stmt = llvm::dyn_cast<clang::CaseStmt>(label)) {
+                auto value = buildExprRequired(context, case_stmt->getLHS());
+                appendDiagnostics(result, value.diagnostics);
+                current = &startCase(std::move(value.expr));
+            } else {
+                current = &startCase(std::nullopt);
             }
-            continue;
+            child = label->getSubStmt();
         }
-        if (const auto* default_stmt = llvm::dyn_cast<clang::DefaultStmt>(child)) {
-            current = &startCase(std::nullopt);
-            const clang::Stmt* sub = default_stmt->getSubStmt();
-            if (sub && !llvm::isa<clang::NullStmt>(sub)) {
-                appendBuiltToCurrent(buildStmt(context, sub));
-            }
-            continue;
-        }
-        if (!current) continue;
+        if (!current || !child || llvm::isa<clang::NullStmt>(child)) continue;
         appendBuiltToCurrent(buildStmt(context, child));
     }
     return result;

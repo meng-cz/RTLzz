@@ -160,6 +160,7 @@ PipelineResult errorResult(std::string stage,
                            const DebugSignalsProvider& debug_signals = {}) {
     PipelineResult result;
     result.error = std::move(stage) + ": " + std::move(message);
+    if (context && context->loc.valid()) result.error_loc = context->loc;
     if (debug_text) result.error_debug_text = debug_text();
     if (debug_signals) {
         result.error_rtl_debug_signals = debug_signals();
